@@ -32,6 +32,7 @@ EXPECTED_TOOLS = {
     "get_router_list",
     "load_and_commit_config",
     "confirm_commit",
+    "get_cgnat_status",
 }
 
 REMOVED_TOOLS = {"add_device", "reload_devices"}

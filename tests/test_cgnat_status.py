@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Unit tests for the read-only get_cgnat_status tool and utils.cgnat parsers.
+
+Fixtures are CLI outputs from an SRX4700 CGNAT reference test (Junos 24.4R2)
+and the SRX4600 CGN TechPost, trimmed to a few rows.
+"""
+
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import jmcp
+from tests.test_device_data import get_device
+from utils import cgnat
+
+PORT_BLOCK = """
+Pool name: src-nat64-1
+Port-overloading-factor:     1      Port block size: 2000
+Max port blocks per host:    4      Port block active timeout:     0
+Last active block recycle timeout: 120
+Used/total port blocks: 0/65536
+Pool name: src-pba-14
+Port-overloading-factor:     1      Port block size: 500
+Max port blocks per host:    4      Port block active timeout:     0
+Last active block recycle timeout: 120
+Used/total port blocks: 729/864
+Host_IP                        External_IP                     Port_Block        Ports_Used/        Block_State/
+                                                                 Range           Ports_Total        Left_Time(s)
+10.14.24.7                     172.14.0.7                      32024-32523           0/500*1           Query/110
+10.14.16.8                     172.14.0.8                       1524-2023            0/500*1           Query/105
+10.14.0.14                     172.14.0.14                     62024-62523           1/500*1          Active/-
+10.14.16.18                    172.14.0.18                      2524-3023            1/500*1          Active/-
+10.14.24.18                    172.14.0.18                     58524-59023           0/500*1           Query/68
+"""
+
+PORT_BLOCK_HOST = """
+Pool name: src-pba-5
+Port-overloading-factor:     1      Port block size: 500
+Max port blocks per host:    4      Port block active timeout:     0
+Last active block recycle timeout: 120
+Used/total port blocks per host: 4/4
+Host_IP                        External_IP                     Port_Block        Ports_Used/        Block_State/
+                                                                 Range           Ports_Total        Left_Time(s)
+10.5.0.6                       172.5.0.6                       14524-15023         500/500*1          Active/-
+10.5.0.6                       172.5.0.6                       27024-27523         500/500*1        Inactive/-
+10.5.0.6                       172.5.0.6                       54024-54523         500/500*1        Inactive/-
+10.5.0.6                       172.5.0.6                       60524-61023         500/500*1        Inactive/-
+"""
+
+DETERMINISTIC = """
+Pool name: src-dnat-5
+Port-overloading-factor:     1      Port block size: 2000
+Used/total port blocks: 1/65536
+Host_IP                        External_IP                        Port_Block              Ports_Used/
+                                                                     Range                 Ports_Total
+10.5.0.6                       172.5.0.0                         13024-15023               2000/2000*1
+"""
+
+POOL_ALL = """
+Total pools: 1
+Pool name                  : CGN-PBA-POOL
+Pool id                    : 4
+Routing instance           : default
+Host address base          : 0.0.0.0
+Port                       : [1024, 65535]
+port overloading           : 1
+Total addresses            : 1
+Translation hits           : 1234
+Address range                        Single Ports   Twin Ports
+     10.150.0.1 - 10.150.0.1              12              0
+Total used ports           :         12              0
+"""
+
+MONITORING = """
+                  Flow session   Flow session     CP session     CP session
+FPC PIC CPU Mem        current        maximum        current        maximum
+  0   0   1 18          10128       44040192              0              0
+"""
+
+FLOW_SUMMARY = """
+Valid sessions: 2000
+Pending sessions: 0
+Invalidated sessions: 3597
+Sessions in other states: 0
+Total sessions: 5597
+"""
+
+FLOW_STATS = """
+    Current sessions: 644383
+    Packets received: 2571372129
+    Packets transmitted: 1536329509
+    Packets forwarded/queued: 40013
+    Packets copied: 945319252
+    Packets dropped: 89683379
+    Services-offload packets processed: 61341780228
+    Fragment packets: 19782641
+"""
+
+LOG_STATS = """
+Log Module Statistics
+Name               Generated          Discarded
+--------------------------------------------
+UTM               0            0
+SCREEN              1304           0
+NAT              1846321            232
+FLOW               8336011           0
+"""
+
+PERSISTENT = """
+binding total : 2097152
+binding in use : 2983
+enode total : 67108864
+enode in use : 0
+"""
+
+HA_INFO = """
+Node Status: ONLINE
+Local-id: 1
+HA Peer Information:
+  Peer Id: 2        IP address: 192.168.255.3 Interface: lo0.10
+  Encrypted: NO        Conn State: UP
+  Cold Sync Status: IN-PROGRESS
+  Peer ICD Conn State: UP
+Services Redundancy Group: 0
+    Current State: ONLINE
+Services Redundancy Group: 1
+    Deployment Type: ROUTING
+    Status: ACTIVE
+    Activeness Priority: 200
+    Control Plane State: READY
+"""
+
+
+def fake_run(outputs: dict):
+    def run(command: str) -> str:
+        for prefix, text in outputs.items():
+            if command.startswith(prefix):
+                return text
+        return "error: syntax error"
+
+    return run
+
+
+ALL_OUTPUTS = {
+    "show security nat source summary": "Total pools: 1\nTotal rules: 2\n",
+    "show security nat source pool all": POOL_ALL,
+    "show security nat source port-block host-ip": PORT_BLOCK_HOST,
+    "show security nat source port-block": PORT_BLOCK,
+    "show security nat source deterministic": DETERMINISTIC,
+    "show security nat source persistent-nat-table summary": PERSISTENT,
+    "show security monitoring": MONITORING,
+    "show security flow session protocol tcp summary": "Total sessions: 536961\n",
+    "show security flow session protocol udp summary": "Total sessions: 136829\n",
+    "show security flow session summary": FLOW_SUMMARY,
+    "show security flow statistics": FLOW_STATS,
+    "show security log statistics": LOG_STATS,
+    "show chassis high-availability information": HA_INFO,
+}
+
+
+class CgnatParserTests(unittest.TestCase):
+    def test_port_block_pools_and_rows(self):
+        pools = cgnat.parse_port_blocks(PORT_BLOCK)
+        self.assertEqual([p["pool"] for p in pools], ["src-nat64-1", "src-pba-14"])
+        pba = pools[1]
+        self.assertEqual(pba["block_size"], 500)
+        self.assertEqual(pba["max_blocks_per_host"], 4)
+        self.assertEqual(pba["last_block_recycle_timeout"], 120)
+        self.assertEqual((pba["used_blocks"], pba["total_blocks"]), (729, 864))
+        self.assertEqual(pba["used_perc"], 84.38)
+        self.assertEqual(pba["listed_blocks"], 5)
+        self.assertEqual(pba["block_states"], {"Query": 3, "Active": 2})
+        self.assertEqual(pba["query_share_perc"], 60.0)
+        self.assertEqual(pba["hosts_per_external_ip_max"], 2)
+        self.assertEqual(pba["blocks"][0]["left_time"], 110)
+        self.assertIsNone(pba["blocks"][2]["left_time"])
+
+    def test_port_block_host_at_max(self):
+        (pool,) = cgnat.parse_port_blocks(PORT_BLOCK_HOST)
+        self.assertEqual(pool["host_used_blocks"], 4)
+        self.assertEqual(pool["hosts_at_max_blocks"], 1)
+        self.assertEqual(pool["hosts_at_max_blocks_sample"], ["10.5.0.6"])
+        self.assertEqual(pool["blocks_per_host_distribution"], {"4": 1})
+
+    def test_deterministic_full_block(self):
+        (pool,) = cgnat.parse_port_blocks(DETERMINISTIC)
+        self.assertEqual(pool["blocks"][0]["ports_used"], 2000)
+        self.assertNotIn("state", pool["blocks"][0])
+        self.assertEqual(pool["hosts_with_full_block"], 1)
+
+    def test_source_pool_all(self):
+        (pool,) = cgnat.parse_source_pools(POOL_ALL)
+        self.assertEqual(pool["pool"], "CGN-PBA-POOL")
+        self.assertEqual(pool["translation_hits"], 1234)
+        self.assertEqual(pool["total_addresses"], 1)
+        self.assertEqual(pool["address_ranges"][0]["single_ports"], 12)
+        self.assertEqual(pool["total_used_single_ports"], 12)
+
+    def test_monitoring_and_logs(self):
+        (row,) = cgnat.parse_security_monitoring(MONITORING)
+        self.assertEqual(row["sessions_current"], 10128)
+        self.assertEqual(row["sessions_max"], 44040192)
+        logs = cgnat.parse_log_statistics(LOG_STATS)
+        self.assertEqual(
+            logs["NAT"],
+            {"generated": 1846321, "discarded": 232, "discarded_perc": 0.01},
+        )
+
+    def test_ha(self):
+        ha = cgnat.parse_ha_information(HA_INFO)
+        self.assertEqual(ha["peer_conn_state"], "UP")
+        self.assertEqual(ha["cold_sync_status"], "IN-PROGRESS")
+        self.assertEqual(
+            [(s["id"], s["state"]) for s in ha["srgs"]], [(0, "ONLINE"), (1, "ACTIVE")]
+        )
+        self.assertEqual(ha["srgs"][1]["activeness_priority"], 200)
+
+    def test_summary_command_is_filtered(self):
+        cmds = cgnat.build_commands(["port_blocks"])
+        self.assertIn("| match", cmds["port_blocks"]["port_block"])
+        cmds = cgnat.build_commands(["port_blocks"], block_detail=True)
+        self.assertEqual(
+            cmds["port_blocks"]["port_block"], "show security nat source port-block"
+        )
+        cmds = cgnat.build_commands(
+            ["port_blocks", "deterministic"], host_ip="10.5.0.6"
+        )
+        self.assertTrue(
+            cmds["deterministic"]["deterministic"].endswith("host-ip 10.5.0.6")
+        )
+
+
+class CgnatCollectTests(unittest.TestCase):
+    def test_collect_all_kpis_and_findings(self):
+        status = cgnat.collect_cgnat_status(fake_run(ALL_OUTPUTS))
+        kpis = status["kpis"]
+        # utility-MIB style keys from SRX_CGN.docx
+        self.assertEqual(kpis["pba_blocks_src-pba-14_used"], 729)
+        self.assertEqual(kpis["pba_blocks_src-pba-14_total"], 864)
+        self.assertEqual(kpis["pba_blocks_used"], 729)
+        self.assertEqual(kpis["pba_blocks_total"], 66400)
+        # rounded up like pba-umib.py
+        self.assertEqual(kpis["pba_blocks_src-pba-14_used_perc"], 85)
+        self.assertEqual(kpis["pba_blocks_used_perc"], 2)
+        self.assertEqual(kpis["session_count_tcp"], 536961)
+        self.assertEqual(kpis["session_count_udp"], 136829)
+        self.assertNotIn("session_count_gre", kpis)
+        self.assertEqual(kpis["persistent_nat_bindings_in_use"], 2983)
+        self.assertEqual(kpis["services_offload_share_perc"], 95.98)
+        self.assertEqual(kpis["log_nat_discarded"], 232)
+        self.assertEqual(kpis["nat_translation_hits_total"], 1234)
+        checks = {f["check"]: f["severity"] for f in status["findings"]}
+        self.assertEqual(checks["pba_pool_utilization"], "warning")
+        self.assertEqual(checks["pba_query_state_share"], "info")
+        self.assertEqual(checks["nat_log_discards"], "warning")
+        self.assertEqual(checks["mnha_cold_sync_status"], "critical")
+        self.assertEqual(status["findings"][0]["severity"], "critical")
+        # GRE / ESP / ICMP summaries failed but the sessions section survives
+        self.assertIn("sessions", status["sections"])
+        self.assertIn("protocol_gre", status["errors"]["sessions"])
+
+    def test_rpc_pool_blocks_override_text(self):
+        calls = []
+
+        def pool_blocks(name):
+            calls.append(name)
+            if name == "src-nat64-1":
+                raise RuntimeError("rpc failed")
+            return (100, 1000)
+
+        status = cgnat.collect_cgnat_status(
+            fake_run(ALL_OUTPUTS), sections=["port_blocks"], pool_blocks=pool_blocks
+        )
+        self.assertEqual(calls, ["src-nat64-1", "src-pba-14"])
+        kpis = status["kpis"]
+        self.assertEqual(kpis["pba_blocks_src-pba-14_used"], 100)
+        self.assertEqual(kpis["pba_blocks_src-pba-14_used_perc"], 10)
+        # failed RPC keeps the text numbers for that pool
+        self.assertEqual(kpis["pba_blocks_src-nat64-1_total"], 65536)
+        self.assertIn("src-nat64-1", status["errors"]["pool_blocks_rpc"])
+
+    def test_failed_section_is_reported_not_parsed(self):
+        outputs = dict(ALL_OUTPUTS)
+        outputs["show chassis high-availability information"] = (
+            "error: High Availability is not configured"
+        )
+        status = cgnat.collect_cgnat_status(fake_run(outputs), sections=["ha"])
+        self.assertNotIn("ha", status["sections"])
+        self.assertIn("ha", status["errors"])
+        self.assertEqual(status["findings"], [])
+
+    def test_row_trim(self):
+        status = cgnat.collect_cgnat_status(
+            fake_run(ALL_OUTPUTS),
+            sections=["port_blocks"],
+            block_detail=True,
+            max_rows=2,
+        )
+        pool = status["sections"]["port_blocks"]["pools"][1]
+        self.assertEqual(len(pool["blocks"]), 2)
+        self.assertTrue(pool["blocks_truncated"])
+        self.assertEqual(pool["listed_blocks"], 5)
+
+
+class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._original_devices = jmcp.devices.copy()
+        jmcp.connection_pool.close_all(shutdown=False)
+        jmcp.devices = {"srx1": get_device("router1")}
+
+    def tearDown(self):
+        jmcp.devices = self._original_devices
+        jmcp.connection_pool.close_all(shutdown=False)
+
+    @patch("jmcp.Device")
+    async def test_handler_runs_only_show_commands(self, mock_device_class):
+        device = MagicMock()
+        reply = MagicMock()
+        reply.findtext.side_effect = lambda path: {
+            ".//source-pool-blk-used": "7",
+            ".//source-pool-blk-total": "264192",
+        }[path]
+        device.rpc.retrieve_source_nat_pool_information.return_value = reply
+        run = fake_run(ALL_OUTPUTS)
+        device.cli.side_effect = lambda command, warning=False: run(command)
+        mock_device_class.return_value = device
+
+        result = await jmcp.handle_get_cgnat_status(
+            {"router_name": "srx1", "host_ip": "10.5.0.6"}, context=MagicMock()
+        )
+        payload = json.loads(result[0].text)
+        self.assertEqual(payload["router_name"], "srx1")
+        self.assertEqual(payload["kpis"]["pba_blocks_src-pba-5_used"], 7)
+        device.rpc.retrieve_source_nat_pool_information.assert_called_with(
+            normalize=True, pool_name="src-pba-5"
+        )
+        sent = [c.args[0] for c in device.cli.call_args_list]
+        self.assertTrue(sent)
+        self.assertTrue(all(c.startswith("show ") for c in sent))
+        self.assertIn("show security nat source port-block host-ip 10.5.0.6", sent)
+
+    async def test_handler_validates_input(self):
+        ctx = MagicMock()
+        bad = [
+            {"router_name": "missing"},
+            {"router_name": "srx1", "host_ip": "10.0.0.1; request system reboot"},
+            {"router_name": "srx1", "sections": ["pools", "bogus"]},
+            {"router_name": "srx1", "sections": ["deterministic"]},
+        ]
+        for args in bad:
+            text = (await jmcp.handle_get_cgnat_status(args, context=ctx))[0].text
+            self.assertTrue(
+                text.startswith("Error") or "not found" in text, msg=f"{args}: {text}"
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

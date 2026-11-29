@@ -20,6 +20,7 @@
 from __future__ import annotations as _annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import os
@@ -67,6 +68,7 @@ from utils.config import (
     validate_all_devices,
 )
 from utils.token_file import DEFAULT_TOKENS_FILE
+from utils import cgnat
 
 # Setup logging
 logging.basicConfig(
@@ -1999,6 +2001,90 @@ async def handle_confirm_commit(
     ]
 
 
+def _collect_cgnat_status(router_name: str, timeout: int, options: dict) -> dict:
+    """Run the fixed CGNAT show commands over one pooled connection."""
+    with connection_pool.get_connection(router_name, timeout) as junos_device:
+
+        def run(command: str) -> str:
+            try:
+                return junos_device.cli(command, warning=False)
+            except Exception as e:  # one failing command must not hide the rest
+                return f"Error: {e}"
+
+        def pool_blocks(pool_name: str):
+            # Same RPC and fields as JNPRAutomate/srx-pba-utility-mib pba-umib.py
+            reply = junos_device.rpc.retrieve_source_nat_pool_information(
+                normalize=True, pool_name=pool_name
+            )
+            used = reply.findtext(".//source-pool-blk-used")
+            total = reply.findtext(".//source-pool-blk-total")
+            if used is None or total is None:
+                return None
+            return int(used), int(total)
+
+        return cgnat.collect_cgnat_status(run, pool_blocks=pool_blocks, **options)
+
+
+async def handle_get_cgnat_status(
+    arguments: dict, context: Context
+) -> list[types.ContentBlock]:
+    """Handler for get_cgnat_status tool (read-only SRX CGNAT health)."""
+    start_time = time.time()
+    router_name = arguments.get("router_name", "")
+    timeout = get_timeout_with_fallback(arguments.get("timeout"))
+    sections = arguments.get("sections") or list(cgnat.DEFAULT_SECTIONS)
+    host_ip = arguments.get("host_ip")
+
+    def text(message: str) -> list[types.ContentBlock]:
+        return [types.TextContent(type="text", text=message)]
+
+    if router_name not in devices:
+        return text(f"Router {router_name} not found in the device mapping.")
+    if not isinstance(sections, list) or not all(s in cgnat.SECTIONS for s in sections):
+        return text(
+            "Error: sections must be a list drawn from: " + ", ".join(cgnat.SECTIONS)
+        )
+    if host_ip is not None:
+        try:
+            host_ip = str(ipaddress.ip_address(str(host_ip).strip()))
+        except ValueError:
+            return text(f"Error: host_ip '{host_ip}' is not a valid IP address.")
+    if "deterministic" in sections and not host_ip:
+        return text(
+            "Error: the deterministic section lists every host, so it needs host_ip."
+        )
+    try:
+        max_rows = int(arguments.get("max_rows", 50))
+    except (TypeError, ValueError):
+        return text("Error: max_rows must be an integer.")
+
+    options = {
+        "sections": sections,
+        "host_ip": host_ip,
+        "block_detail": bool(arguments.get("block_detail", False)),
+        "include_raw": bool(arguments.get("include_raw", False)),
+        "max_rows": max(0, max_rows),
+    }
+    try:
+        status = await anyio.to_thread.run_sync(
+            _collect_cgnat_status, router_name, timeout, options
+        )
+    except ValueError as ve:
+        return text(f"Error: {ve}")
+    except ConnectError as ce:
+        return text(f"Connection error to {router_name}: {ce}")
+    except Exception as e:
+        return text(f"An error occurred: {e}")
+
+    status = {
+        "router_name": router_name,
+        "collected_at": datetime.now(timezone.utc).isoformat(),
+        "execution_duration": round(time.time() - start_time, 3),
+        **status,
+    }
+    return text(json.dumps(status, indent=2))
+
+
 def _is_error_content(content_blocks: list[types.ContentBlock]) -> bool:
     """Best-effort detection of tool-level failures from text responses."""
     error_prefixes = (
@@ -2038,6 +2124,7 @@ TOOL_HANDLERS = {
     "load_and_commit_config": handle_load_and_commit_config,
     "confirm_commit": handle_confirm_commit,
     "execute_junos_pfe_command": handle_execute_pfe_command,
+    "get_cgnat_status": handle_get_cgnat_status,
 }
 
 
@@ -2421,6 +2508,70 @@ def create_mcp_server() -> Server:
                         "timeout": {
                             "type": "integer",
                             "description": "Timeout in seconds",
+                            "default": 360,
+                        },
+                    },
+                    "required": ["router_name"],
+                },
+            ),
+            types.Tool(
+                name="get_cgnat_status",
+                description=(
+                    "Read-only SRX CGNAT health check. Runs a fixed set of "
+                    "'show security nat source ...', session, flow, log and MNHA "
+                    "commands and returns parsed JSON: per-pool PBA block use, "
+                    "hosts at max blocks, block states, persistent NAT bindings, "
+                    "session table use and sessions by protocol, offload share, "
+                    "NAT log discards and MNHA state, plus KPIs named like the "
+                    "SRX PBA utility MIB (pba_blocks_<pool>_used_perc, "
+                    "session_count_<proto>) and findings with severity. "
+                    "Never changes configuration."
+                ),
+                inputSchema={
+                    "type": "object",
+                    "properties": {
+                        "router_name": {
+                            "type": "string",
+                            "description": "The name of the SRX",
+                        },
+                        "sections": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": list(cgnat.SECTIONS)},
+                            "description": (
+                                "Sections to collect. Default: all except "
+                                "'deterministic', which needs host_ip."
+                            ),
+                        },
+                        "host_ip": {
+                            "type": "string",
+                            "description": (
+                                "Subscriber (internal) IP: limits port-block and "
+                                "deterministic output to this host"
+                            ),
+                        },
+                        "block_detail": {
+                            "type": "boolean",
+                            "description": (
+                                "List every allocated port block (needed for hosts "
+                                "at max blocks and block states). Off by default "
+                                "because large CGNs hold hundreds of thousands of "
+                                "blocks."
+                            ),
+                            "default": False,
+                        },
+                        "max_rows": {
+                            "type": "integer",
+                            "description": "Block rows returned per pool (statistics use all rows)",
+                            "default": 50,
+                        },
+                        "include_raw": {
+                            "type": "boolean",
+                            "description": "Also return the raw CLI text of each command",
+                            "default": False,
+                        },
+                        "timeout": {
+                            "type": "integer",
+                            "description": "Command timeout in seconds",
                             "default": 360,
                         },
                     },
