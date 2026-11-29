@@ -262,6 +262,12 @@ def parse_source_pools(text: str) -> list[dict]:
         if ranges:
             pool["address_ranges"] = ranges
         pool.pop("total_used_ports", None)
+        # PBA pools also print "Used/total port blocks: U/T" here
+        blocks = re.search(r"Used/total port blocks\s*:\s*(\d+)/(\d+)", chunk)
+        if blocks:
+            pool["used_blocks"] = int(blocks.group(1))
+            pool["total_blocks"] = int(blocks.group(2))
+            pool.pop("used_total_port_blocks", None)
         pools.append(pool)
     return pools
 
@@ -274,7 +280,8 @@ def parse_security_monitoring(text: str) -> list[dict]:
     rows = []
     for line in (text or "").splitlines():
         m = re.match(
-            r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)(?:\s+(\d+)\s+(\d+))?\s*$",
+            r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)"
+            r"(?:\s+(\d+|N/A)\s+(\d+|N/A))?\s*$",
             line,
         )
         if not m:
@@ -287,8 +294,10 @@ def parse_security_monitoring(text: str) -> list[dict]:
             "sessions_current": int(m.group(5)),
             "sessions_max": int(m.group(6)),
         }
-        if m.group(7) is not None:
+        # vSRX prints N/A for the CP session columns
+        if m.group(7) and m.group(7).isdigit():
             row["cp_sessions_current"] = int(m.group(7))
+        if m.group(8) and m.group(8).isdigit():
             row["cp_sessions_max"] = int(m.group(8))
         row["sessions_used_perc"] = _perc(row["sessions_current"], row["sessions_max"])
         rows.append(row)
@@ -305,6 +314,18 @@ def parse_session_summary(text: str) -> dict:
     for m in re.finditer(r"(?m)^\s*([A-Za-z ]+?) sessions:\s*(\d+)\s*$", text or ""):
         key = _norm_key(m.group(1)) + "_sessions"
         totals[key] = totals.get(key, 0) + int(m.group(2))
+    # vSRX / branch format: "Sessions-in-use: N", "Maximum-sessions: N",
+    # "Unicast-sessions: N" ... and no "Total sessions" line.
+    for m in re.finditer(
+        r"(?m)^\s*(Sessions-in-use|Maximum-sessions|Unicast-sessions|"
+        r"Multicast-sessions|Services-offload-sessions|Failed-sessions|"
+        r"Sessions-in-drop-flow):\s*(\d+)\s*$",
+        text or "",
+    ):
+        key = _norm_key(m.group(1))
+        totals[key] = totals.get(key, 0) + int(m.group(2))
+    if "total_sessions" not in totals and "sessions_in_use" in totals:
+        totals["total_sessions"] = totals["sessions_in_use"]
     return totals
 
 
@@ -551,6 +572,9 @@ def derive_kpis(sections: dict) -> dict:
     blocks: dict[str, tuple] = {}
     for pool in sections.get("port_blocks", {}).get("pools", []):
         if pool.get("used_blocks") is not None and pool.get("total_blocks"):
+            blocks[pool["pool"]] = (pool["used_blocks"], pool["total_blocks"])
+    for pool in sections.get("pools", {}).get("pools", []):
+        if pool.get("pool") and pool.get("total_blocks") and pool["pool"] not in blocks:
             blocks[pool["pool"]] = (pool["used_blocks"], pool["total_blocks"])
     for name, value in sections.get("pool_blocks_rpc", {}).items():
         if value.get("total_blocks"):

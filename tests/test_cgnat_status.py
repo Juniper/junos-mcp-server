@@ -374,3 +374,77 @@ class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+VSRX_SESSION_SUMMARY = """
+Unicast-sessions: 12
+Multicast-sessions: 0
+Services-offload-sessions: 0
+Failed-sessions: 0
+Sessions-in-drop-flow: 0
+Sessions-in-use: 14
+  Valid sessions: 12
+  Pending sessions: 0
+  Invalidated sessions: 2
+  Sessions in other states: 0
+Maximum-sessions: 524288
+"""
+
+VSRX_MONITORING = """
+                  Flow session   Flow session     CP session     CP session
+FPC PIC CPU Mem        current        maximum        current        maximum
+  0   0   0  72             14         524288            N/A            N/A
+"""
+
+VSRX_POOL_ALL = """
+Total pools: 2
+Pool name                  : CGN-PBA-POOL
+Pool id                    : 4
+Routing instance           : default
+Host address base          : 0.0.0.0
+Port                       : [1024, 65535]
+port overloading           : 1
+Address assignment         : paired
+Total addresses            : 1
+Translation hits           : 65
+Port block size            : 32
+Max port blocks per host   : 4
+Used/total port blocks     : 3/2016
+Address range                        Single Ports   Twin Ports
+     10.150.0.1 - 10.150.0.1              0              0
+Total used ports           :         0              0
+
+Pool name                  : CGN-DET-POOL
+Pool id                    : 5
+Translation hits           : 66
+Port block size            : 100
+Total addresses            : 1
+"""
+
+
+class VsrxFormatTests(unittest.TestCase):
+    """vSRX 24.4R2 output shapes seen on the SRX03/SRX07 lab pair."""
+
+    def test_session_summary_without_total_line(self):
+        parsed = cgnat.parse_session_summary(VSRX_SESSION_SUMMARY)
+        self.assertEqual(parsed["total_sessions"], 14)
+        self.assertEqual(parsed["valid_sessions"], 12)
+        self.assertEqual(parsed["invalidated_sessions"], 2)
+        self.assertEqual(parsed["maximum_sessions"], 524288)
+
+    def test_monitoring_with_na_cp_columns(self):
+        (row,) = cgnat.parse_security_monitoring(VSRX_MONITORING)
+        self.assertEqual(row["memory"], 72)
+        self.assertEqual(row["sessions_current"], 14)
+        self.assertEqual(row["sessions_max"], 524288)
+        self.assertNotIn("cp_sessions_current", row)
+
+    def test_pool_all_blocks_feed_kpis(self):
+        pools = cgnat.parse_source_pools(VSRX_POOL_ALL)
+        pba = pools[0]
+        self.assertEqual((pba["used_blocks"], pba["total_blocks"]), (3, 2016))
+        self.assertNotIn("used_blocks", pools[1])
+        kpis = cgnat.derive_kpis({"pools": {"pools": pools}})
+        self.assertEqual(kpis["pba_blocks_CGN-PBA-POOL_total"], 2016)
+        self.assertEqual(kpis["pba_blocks_CGN-PBA-POOL_used_perc"], 1)
+        self.assertNotIn("pba_blocks_CGN-DET-POOL_total", kpis)
