@@ -295,6 +295,19 @@ def parse_security_monitoring(text: str) -> list[dict]:
     return rows
 
 
+def parse_session_summary(text: str) -> dict:
+    """Parse ``show security flow session ... summary``.
+
+    Multi-SPU platforms print one block per FPC/PIC ("Flow Sessions on FPC0
+    PIC1:"), so each ``<state> sessions: N`` line is summed across blocks.
+    """
+    totals: dict = {}
+    for m in re.finditer(r"(?m)^\s*([A-Za-z ]+?) sessions:\s*(\d+)\s*$", text or ""):
+        key = _norm_key(m.group(1)) + "_sessions"
+        totals[key] = totals.get(key, 0) + int(m.group(2))
+    return totals
+
+
 def parse_log_statistics(text: str) -> dict:
     """Parse ``show security log statistics`` (Name / Generated / Discarded)."""
     modules = {}
@@ -413,15 +426,16 @@ def _parse_section(section: str, outputs: dict) -> dict:
     if section == "sessions":
         parsed = {
             "monitoring": parse_security_monitoring(outputs.get("monitoring", "")),
-            "summary": parse_kv(outputs.get("summary", "")),
+            "summary": parse_session_summary(outputs.get("summary", "")),
             "by_protocol": {},
         }
         for proto in SESSION_PROTOCOLS:
             text = outputs.get(f"protocol_{proto}")
             if text is None or _is_error(text):
                 continue
-            kv = parse_kv(text)
-            parsed["by_protocol"][proto] = kv.get("total_sessions")
+            parsed["by_protocol"][proto] = parse_session_summary(text).get(
+                "total_sessions"
+            )
         return parsed
     if section == "flow_statistics":
         return parse_kv(outputs["statistics"])

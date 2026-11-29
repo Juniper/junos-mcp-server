@@ -212,6 +212,18 @@ class CgnatParserTests(unittest.TestCase):
             {"generated": 1846321, "discarded": 232, "discarded_perc": 0.01},
         )
 
+    def test_session_summary_sums_spus(self):
+        text = (
+            "Flow Sessions on FPC0 PIC1:\nValid sessions: 10\nTotal sessions: 12\n\n"
+            "Flow Sessions on FPC0 PIC2:\nValid sessions: 5\nTotal sessions: 6\n"
+        )
+        parsed = cgnat.parse_session_summary(text)
+        self.assertEqual(parsed["valid_sessions"], 15)
+        self.assertEqual(parsed["total_sessions"], 18)
+        self.assertEqual(
+            cgnat.parse_session_summary(FLOW_SUMMARY)["invalidated_sessions"], 3597
+        )
+
     def test_ha(self):
         ha = cgnat.parse_ha_information(HA_INFO)
         self.assertEqual(ha["peer_conn_state"], "UP")
