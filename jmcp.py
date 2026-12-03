@@ -691,6 +691,132 @@ def check_command_blocklist(
     return False, None
 
 
+# Pipe stages permitted in read-only mode: only the ones the device applies to
+# a NETCONF <command>. Text filters (match, except, count, find, last, ...) and
+# no-more are CLI features the device silently ignores over NETCONF, so they
+# are rejected rather than returning unfiltered output. Stages that write files
+# (save, tee, append) or loop (refresh) are rejected as well.
+READ_ONLY_PIPE_STAGES = frozenset({"compare", "display"})
+
+
+def _split_cli_pipeline(command: str) -> list[str] | None:
+    """Split a CLI command on '|' outside double quotes.
+
+    Returns None when a double quote is left unbalanced.
+    """
+    segments: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    for char in command:
+        if char == '"':
+            in_quotes = not in_quotes
+        if char == "|" and not in_quotes:
+            segments.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    if in_quotes:
+        return None
+    segments.append("".join(current))
+    return [" ".join(segment.split()) for segment in segments]
+
+
+def _matches_allowlist_tokens(value: str, pattern: str) -> bool:
+    """Match an allowed prefix pattern against full Junos keywords.
+
+    Unlike the blocklist, literal tokens must match exactly: an abbreviation
+    such as 'sh' could expand to a different command on the device. A final
+    '$' token ends the pattern: the command may not have further tokens.
+    """
+    value_tokens = value.split()
+    pattern_tokens = _split_blocklist_pattern_tokens(pattern)
+    exact = bool(pattern_tokens) and pattern_tokens[-1] == "$"
+    if exact:
+        pattern_tokens = pattern_tokens[:-1]
+        if len(value_tokens) != len(pattern_tokens):
+            return False
+    if len(value_tokens) < len(pattern_tokens):
+        return False
+
+    regex_metacharacters = frozenset(".^$*+?{}[]\\|()")
+    for value_token, pattern_token in zip(value_tokens, pattern_tokens):
+        if regex_metacharacters.isdisjoint(pattern_token):
+            if value_token != pattern_token:
+                return False
+        elif not re.fullmatch(pattern_token, value_token):
+            return False
+
+    return True
+
+
+def check_command_allowlist(
+    command: str, allow_file: str = "allow.cmd"
+) -> tuple[bool, str | None]:
+    """Return whether an operational command is rejected in read-only mode.
+
+    The command (before any pipe) must start with a pattern from allow.cmd,
+    using full keywords, and every pipe stage must start with a keyword from
+    READ_ONLY_PIPE_STAGES. Fails closed: a missing or unreadable allowlist,
+    an empty command or an unbalanced quote rejects the command.
+    """
+    allow_file_path = Path(allow_file)
+    if not allow_file_path.is_absolute() and not allow_file_path.exists():
+        allow_file_path = Path(__file__).resolve().parent / allow_file
+
+    if not allow_file_path.exists():
+        return (
+            True,
+            f"Error: allowlist file '{allow_file_path}' not found. "
+            "Refusing to execute command in read-only mode.",
+        )
+
+    try:
+        with open(allow_file_path, "r", encoding="utf-8") as f:
+            allowed_patterns = [
+                line.strip()
+                for line in f
+                if line.strip() and not line.strip().startswith("#")
+            ]
+    except OSError as e:
+        return True, f"Error: unable to read allowlist file '{allow_file_path}': {e}"
+
+    segments = _split_cli_pipeline(command or "")
+    if segments is None:
+        return True, "Command rejected in read-only mode: unbalanced double quote."
+
+    base_command, pipe_stages = segments[0], segments[1:]
+    if not base_command:
+        return True, "Command rejected in read-only mode: empty command."
+
+    for stage in pipe_stages:
+        keyword = stage.split()[0] if stage else ""
+        if keyword not in READ_ONLY_PIPE_STAGES:
+            return True, (
+                f"Command rejected in read-only mode: pipe stage '| {stage}' "
+                "is not allowed. Allowed pipe stages: "
+                + ", ".join(sorted(READ_ONLY_PIPE_STAGES))
+                + ". Text filters such as match, count or last are ignored by "
+                "the device over NETCONF; narrow the output with command "
+                "arguments instead (e.g. 'show interfaces terse et-*')."
+            )
+
+    for pattern in allowed_patterns:
+        try:
+            if _matches_allowlist_tokens(base_command, pattern):
+                return False, None
+        except re.error as e:
+            return (
+                True,
+                f"Error: invalid regex in '{allow_file_path}': '{pattern}' ({e})",
+            )
+
+    return True, (
+        f"Command rejected in read-only mode: '{base_command}' matches no "
+        f"pattern in '{allow_file_path.name}'. Use full keywords, not "
+        "abbreviations."
+    )
+
+
 def validate_token_from_file(
     token: str, token_file: str | Path = DEFAULT_TOKENS_FILE
 ) -> bool:
@@ -2040,14 +2166,55 @@ TOOL_HANDLERS = {
     "execute_junos_pfe_command": handle_execute_pfe_command,
 }
 
+# Tools that change device state (configuration commits, commit confirmation)
+# or reach the PFE shell. --read-only removes them from tools/list and refuses
+# calls to them. This is defense in depth only: execute_junos_command can still
+# run disruptive operational commands, so the device-side login class of the
+# SSH user must enforce read-only access.
+WRITE_TOOLS = frozenset(
+    {
+        "load_and_commit_config",
+        "render_and_apply_j2_template",
+        "confirm_commit",
+        "execute_junos_pfe_command",
+    }
+)
 
-def create_mcp_server() -> Server:
-    """Create and configure the MCP server with all tools"""
+# Tools taking a free-form operational command. In read-only mode their
+# command must pass check_command_allowlist (allow.cmd) in addition to the
+# handler's own blocklist check.
+READ_ONLY_COMMAND_TOOLS = frozenset(
+    {"execute_junos_command", "execute_junos_command_batch"}
+)
+
+
+def create_mcp_server(read_only: bool = False) -> Server:
+    """Create and configure the MCP server.
+
+    With read_only=True, the tools in WRITE_TOOLS are neither advertised nor
+    callable.
+    """
     app = Server(JUNOS_MCP, version="1.1.0")
 
     @app.call_tool()
     async def call_tool(name: str, arguments: dict) -> types.CallToolResult:
         """Handle tool calls using the tool registry."""
+        if read_only and name in WRITE_TOOLS:
+            log.warning("Refused call to %s: server is in read-only mode", name)
+            return [
+                types.TextContent(
+                    type="text",
+                    text=f"Error: tool '{name}' is disabled because the server "
+                    "runs in read-only mode.",
+                )
+            ]
+        if read_only and name in READ_ONLY_COMMAND_TOOLS:
+            is_rejected, message = check_command_allowlist(
+                (arguments or {}).get("command", "")
+            )
+            if is_rejected:
+                log.warning("Refused %s: %s", name, message)
+                return [types.TextContent(type="text", text=message)]
         handler = TOOL_HANDLERS.get(name)
         if handler:
             try:
@@ -2081,7 +2248,13 @@ def create_mcp_server() -> Server:
 
     @app.list_tools()
     async def list_tools() -> list[types.Tool]:
-        """List available tools"""
+        """List available tools (without WRITE_TOOLS in read-only mode)"""
+        tools = _all_tools()
+        if read_only:
+            tools = [tool for tool in tools if tool.name not in WRITE_TOOLS]
+        return tools
+
+    def _all_tools() -> list[types.Tool]:
         return [
             types.Tool(
                 name="execute_junos_command",
@@ -2473,6 +2646,18 @@ def main():
             "only - DO NOT use in production."
         ),
     )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        default=False,
+        help=(
+            "Disable the tools that change device state or reach the PFE "
+            "shell: " + ", ".join(sorted(WRITE_TOOLS)) + ". Also give the "
+            "SSH user a read-only Junos login class. execute_junos_command "
+            "and execute_junos_command_batch stay available, restricted to "
+            "the commands in allow.cmd."
+        ),
+    )
 
     # Parse the arguments
     args = parser.parse_args()
@@ -2574,7 +2759,9 @@ def main():
     signal.signal(signal.SIGTERM, signal_handler)
 
     # Create MCP server
-    mcp_server = create_mcp_server()
+    if args.read_only:
+        log.info("Read-only mode: disabled tools %s", ", ".join(sorted(WRITE_TOOLS)))
+    mcp_server = create_mcp_server(read_only=args.read_only)
 
     # Run with the specified transport
     try:

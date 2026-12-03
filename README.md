@@ -40,6 +40,7 @@ LLM interactions with network equipment.
       - [Docker with Authentication](#docker-with-authentication)
     - [Security Best Practices](#security-best-practices-1)
     - [Token File Format](#token-file-format)
+  - [Read-Only Mode](#read-only-mode)
   - [GuardRails for Config Commit](#guardrails-for-config-commit)
   - [GuardRails for Executing Operational Commands](#guardrails-for-executing-operational-commands)
   - [Using MCP Server with Juniper Cloud-Native Router (JCNR)](#using-mcp-server-with-juniper-cloud-native-router-jcnr)
@@ -599,6 +600,60 @@ The `.tokens` file stores tokens in JSON format:
 ```
 
 **Important**: Keep this file secure and don't commit it to version control.
+
+## Read-Only Mode
+
+Start the server with `--read-only` to disable every tool that changes device
+state or reaches the PFE shell:
+
+- `load_and_commit_config`
+- `render_and_apply_j2_template`
+- `confirm_commit`
+- `execute_junos_pfe_command`
+
+These tools are left out of `tools/list`, and calls to them are refused
+without contacting a device.
+
+```bash
+python jmcp.py -f devices.json -t streamable-http --read-only
+```
+
+`execute_junos_command` and `execute_junos_command_batch` stay available, but
+in read-only mode their `command` must also pass the allowlist in `allow.cmd`
+(on top of `block.cmd`):
+
+- Each non-comment line is a command prefix. Literal tokens must be full Junos
+  keywords: `sh int` is rejected, because an abbreviation could expand to a
+  different command on the device. Tokens containing regex metacharacters are
+  matched as a full regex against one word, e.g. `ping [0-9.]+ count [0-9]{1,2}`.
+- A final `$` word forbids further words: `show version $` allows
+  `show version` (plus permitted pipe stages) but not `show version detail`.
+- Every pipe stage must start with `display` or `compare`, the only stages the
+  device applies to a NETCONF command (e.g. `| display set`,
+  `| compare rollback 1`). Text filters such as `match`, `except`, `count`,
+  `find`, `last` and `no-more` are CLI features the device silently ignores
+  over NETCONF, so they are rejected instead of returning unfiltered output;
+  narrow the output with command arguments (`show interfaces terse et-*`)
+  instead. Stages that write files (`save`, `tee`, `append`) are rejected too.
+  A `|` inside double quotes is not treated as a pipe.
+- A missing or empty `allow.cmd`, an empty command or an unbalanced quote
+  rejects the command.
+
+The shipped `allow.cmd` permits `show` only.
+
+**This is defense in depth, not an access control.** Enforce read-only access
+on the device by giving the SSH user from `devices.json` a restricted login
+class, for example:
+
+```text
+set system login class mcp-ro permissions [ view view-configuration ]
+set system login class mcp-ro allow-commands "^(show|ping|traceroute) .*"
+set system login class mcp-ro deny-commands "^(file|start|request|clear|restart|monitor|test) .*"
+set system login user mcp-ro class mcp-ro authentication ssh-ed25519 "<public key>"
+```
+
+Without the `secret` permission, Junos masks passwords and keys in the
+configuration that `get_junos_config` returns.
 
 ## GuardRails for Config Commit
 
