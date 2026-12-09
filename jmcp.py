@@ -48,6 +48,7 @@ from jnpr.junos.exception import (
     RpcTimeoutError,
 )
 from jnpr.junos.utils.config import Config
+from lxml import etree
 from mcp.server.lowlevel import Server
 from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.session import ServerSessionT
@@ -1180,6 +1181,41 @@ def _parse_confirm_timeout(value) -> int | None:
     return value
 
 
+DIFF_FORMATS = ("text", "xml")
+
+
+def _parse_diff_format(value) -> str:
+    """Validate an optional diff_format argument.
+
+    Returns "text" (the default, `show | compare`) or "xml". Raises ValueError
+    for anything else.
+    """
+    if value is None:
+        return "text"
+    if not isinstance(value, str) or value.lower() not in DIFF_FORMATS:
+        raise ValueError(
+            f"diff_format must be one of {', '.join(DIFF_FORMATS)}, got {value!r}"
+        )
+    return value.lower()
+
+
+def _candidate_diff_xml(dev: Device) -> str:
+    """The candidate's changes against the active configuration, as Junos XML.
+
+    The same comparison as `show | compare`, asked for as XML: every changed
+    element carries its full hierarchy and an `operation` attribute (create or
+    delete), or `inactive`, so a client can tell what a change touches without
+    parsing the indented text patch. Raises ValueError when the device answers
+    with something else than a <configuration> element.
+    """
+    reply = dev.rpc.get_configuration(
+        {"compare": "rollback", "rollback": "0", "format": "xml"}
+    )
+    if not isinstance(reply, etree._Element) or reply.tag != "configuration":
+        raise ValueError("the device did not return an XML diff of the candidate")
+    return etree.tostring(reply, pretty_print=True, encoding="unicode").strip()
+
+
 def _confirmed_commit_note(router_name: str, confirm_timeout: int | None) -> str:
     """Reminder appended to a successful commit result when it must be confirmed."""
     if confirm_timeout is None:
@@ -1766,6 +1802,11 @@ async def handle_load_and_commit_config(
     except ValueError as ve:
         confirm_timeout = None
         confirm_error = f"Error: {ve}"
+    try:
+        diff_format = _parse_diff_format(arguments.get("diff_format"))
+    except ValueError as ve:
+        diff_format = "text"
+        confirm_error = confirm_error or f"Error: {ve}"
 
     is_blocked, blocked_message = check_config_blocklist(config_text)
     if confirm_error:
@@ -1811,6 +1852,20 @@ async def handle_load_and_commit_config(
                     if not diff:
                         config_util.unlock()
                         return "No configuration changes detected"
+                    if diff_format == "xml":
+                        # Read before the commit check and the commit, while
+                        # the candidate still holds the change. A failure is
+                        # handled below: the candidate is rolled back and
+                        # nothing is committed.
+                        try:
+                            diff = _candidate_diff_xml(junos_device)
+                        except RpcTimeoutError:
+                            raise
+                        except Exception as e:
+                            raise RuntimeError(
+                                f"could not read the XML diff ({e}); nothing "
+                                "was committed"
+                            ) from e
 
                     # Validate before committing. PyEZ returns True, raises
                     # CommitError, or (an ncclient corner case) a truthy error
@@ -1898,6 +1953,7 @@ async def handle_load_and_commit_config(
             "commit_comment": commit_comment,
             "dry_run": dry_run,
             "confirm_timeout_mins": confirm_timeout,
+            "diff_format": diff_format,
         },
     )
 
@@ -2383,6 +2439,19 @@ def create_mcp_server() -> Server:
                                 "confirm_commit is called. Ignored when "
                                 "dry_run=true. Omit for a plain commit."
                             ),
+                        },
+                        "diff_format": {
+                            "type": "string",
+                            "enum": list(DIFF_FORMATS),
+                            "description": (
+                                "How the changes are returned. 'text' is the "
+                                "output of 'show | compare'. 'xml' is the same "
+                                "comparison as Junos XML, where each changed "
+                                "element carries its full hierarchy and an "
+                                "operation attribute; use it when a program "
+                                "reads the changes."
+                            ),
+                            "default": "text",
                         },
                         "timeout": {
                             "type": "integer",
