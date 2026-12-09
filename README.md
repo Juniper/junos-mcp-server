@@ -622,6 +622,29 @@ set system login user ([^ ]+) authentication
 
 This protects common high-risk configuration areas (for example, root authentication or unmanaged local user credential changes) from being committed by automation.
 
+### Reading the changes as XML
+
+`load_and_commit_config` returns the changes of a dry run or a commit after `Changes:`. By default that is the text of `show | compare`. With `diff_format: "xml"` it is the same comparison as Junos XML:
+
+```xml
+<configuration>
+  <protocols>
+    <bgp>
+      <group insert="after" key="[ name='EBGP' ]" operation="create">
+        <name>PROBE</name>
+        <type>external</type>
+        <neighbor inactive="inactive">
+          <name>192.0.2.99</name>
+          <peer-as>65099</peer-as>
+        </neighbor>
+      </group>
+    </bgp>
+  </protocols>
+</configuration>
+```
+
+Every changed element comes with its full hierarchy and an `operation` attribute, so a client that applies its own rules to a change (an approval step, a policy proxy) does not have to parse the indented text patch. If the device does not return an XML comparison, the call fails, the candidate is rolled back and nothing is committed.
+
 ## GuardRails for Executing Operational Commands
 
 The `execute_junos_command` and `execute_junos_command_batch` tools now include command guardrails using `block.cmd`.
