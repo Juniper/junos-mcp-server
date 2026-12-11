@@ -329,11 +329,68 @@ def parse_session_summary(text: str) -> dict:
     return totals
 
 
+def parse_nat_summary(text: str) -> dict:
+    """Parse ``show security nat source summary``.
+
+    Returns the header counters, one row per pool from the pool table and
+    one entry per rule (name, rule set, action, from / to context).
+    """
+    text = text or ""
+    result: dict = {}
+    for key, pattern in (
+        (
+            "total_port_usage",
+            r"Total port number usage for port translation pool:\s*(\d+)",
+        ),
+        ("max_port_number", r"Maximum port number for port translation pool:\s*(\d+)"),
+        ("total_pools", r"Total pools:\s*(\d+)"),
+        ("total_rules", r"Total rules:\s*(\d+)"),
+    ):
+        m = re.search(pattern, text)
+        if m:
+            result[key] = int(m.group(1))
+    pools = []
+    for m in re.finditer(
+        r"(?m)^(\S+)\s+([0-9a-fA-F:.]+-[0-9a-fA-F:.]+)\s+(\S+)\s+(yes|no)\s+(\d+)\s*$",
+        text,
+    ):
+        pools.append(
+            {
+                "pool": m.group(1),
+                "address_range": m.group(2),
+                "routing_instance": m.group(3),
+                "pat": m.group(4) == "yes",
+                "total_addresses": int(m.group(5)),
+            }
+        )
+    result["pools"] = pools
+    rules = []
+    for chunk in re.split(r"(?m)^(?=\s*Rule name\s*:)", text):
+        m = re.match(r"\s*Rule name\s*:\s*(\S+)", chunk)
+        if not m:
+            continue
+        rule = {"rule": m.group(1)}
+        for key, pattern in (
+            ("rule_set", r"Rule set\s*:\s*(\S+)"),
+            ("action", r"Action\s*:\s*(\S+)"),
+        ):
+            mm = re.search(pattern, chunk)
+            if mm:
+                rule[key] = mm.group(1)
+        mm = re.search(r"From\s*:\s*(.+?)\s+To\s*:\s*(.+?)\s*$", chunk, re.M)
+        if mm:
+            rule["from"] = mm.group(1).strip()
+            rule["to"] = mm.group(2).strip()
+        rules.append(rule)
+    result["rules"] = rules
+    return result
+
+
 def parse_log_statistics(text: str) -> dict:
     """Parse ``show security log statistics`` (Name / Generated / Discarded)."""
     modules = {}
     for line in (text or "").splitlines():
-        m = re.match(r"^\s*([A-Z][A-Z0-9_]*)\s+(\d+)\s+(\d+)\s*$", line)
+        m = re.match(r"^\s*([A-Z][A-Z0-9_\-]*)\s+(\d+)\s+(\d+)\s*$", line)
         if m:
             generated, discarded = int(m.group(2)), int(m.group(3))
             modules[m.group(1)] = {
@@ -435,7 +492,7 @@ def build_commands(
 
 def _parse_section(section: str, outputs: dict) -> dict:
     if section == "nat_summary":
-        return parse_kv(outputs["summary"])
+        return parse_nat_summary(outputs["summary"])
     if section == "pools":
         return {"pools": parse_source_pools(outputs["pool_all"])}
     if section == "port_blocks":

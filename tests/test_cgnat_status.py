@@ -448,3 +448,58 @@ class VsrxFormatTests(unittest.TestCase):
         self.assertEqual(kpis["pba_blocks_CGN-PBA-POOL_total"], 2016)
         self.assertEqual(kpis["pba_blocks_CGN-PBA-POOL_used_perc"], 1)
         self.assertNotIn("pba_blocks_CGN-DET-POOL_total", kpis)
+
+
+# Verbatim from SRX03 (vSRX 24.4R2), get_cgnat_status include_raw, 2026-12-11
+LIVE_NAT_SUMMARY = (
+    "\nTotal port number usage for port translation pool: 129012\n"
+    "Maximum port number for port translation pool: 50331648\n"
+    "Total pools: 2\n"
+    "Pool                 Address                  Routing              PAT  Total\n"
+    "Name                 Range                    Instance                  Address\n"
+    "CGN-PBA-POOL         10.150.0.1-10.150.0.1    default              yes  1    \n"
+    "CGN-DET-POOL         10.150.1.1-10.150.1.1    default              yes  1    \n"
+    "\nTotal rules: 2\n"
+    "Rule name : CGN-PBA\n"
+    "    Rule set  : CGN-KALI\n"
+    "    Action    : CGN-PBA-POOL\n"
+    "    From      : untrust               To : trust               \n"
+    "Rule name : CGN-DET\n"
+    "    Rule set  : CGN-KALI\n"
+    "    Action    : CGN-DET-POOL\n"
+    "    From      : untrust               To : trust               \n"
+)
+
+LIVE_LOG_STATS = (
+    "\nLog Module Statistics\nName               Generated       Discarded\n"
+    "--------------------------------------------\n"
+    "NAT                10              0\n"
+    "FLOW               10578           0\n"
+    "STATEFUL-HA-OPEN   0               0\n"
+    "\nLog stream Statistics\nName               send            Fail\n"
+    "--------------------------------------------\n"
+    "192.168.100.10     10575           0\n"
+)
+
+
+class LiveSrx03Tests(unittest.TestCase):
+    def test_nat_summary_lists_every_rule(self):
+        parsed = cgnat.parse_nat_summary(LIVE_NAT_SUMMARY)
+        self.assertEqual(parsed["total_rules"], 2)
+        self.assertEqual(parsed["total_pools"], 2)
+        self.assertEqual([r["rule"] for r in parsed["rules"]], ["CGN-PBA", "CGN-DET"])
+        self.assertEqual(parsed["rules"][1]["action"], "CGN-DET-POOL")
+        self.assertEqual(
+            (parsed["rules"][0]["from"], parsed["rules"][0]["to"]), ("untrust", "trust")
+        )
+        self.assertEqual(
+            [p["pool"] for p in parsed["pools"]], ["CGN-PBA-POOL", "CGN-DET-POOL"]
+        )
+        self.assertTrue(parsed["pools"][0]["pat"])
+
+    def test_log_modules_with_hyphen_and_stream_rows(self):
+        modules = cgnat.parse_log_statistics(LIVE_LOG_STATS)
+        self.assertIn("STATEFUL-HA-OPEN", modules)
+        self.assertEqual(modules["FLOW"]["generated"], 10578)
+        # the stream table row is not a module
+        self.assertNotIn("192.168.100.10", modules)
