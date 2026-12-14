@@ -136,6 +136,15 @@ Junos MCP server supports both streamable-http and stdio transport. Do not use
   - SSH sessions are reused across tool calls via a connection pool; a background
     cleanup thread (running once a minute) closes connections idle longer than this timeout.
   - Default: `300`. Invalid values are logged and fall back to the default.
+- `JUNOS_LEGACY_PENDING_DETECTION`: Set to `1` for devices on older Junos releases whose
+  commit history does not show a pending `commit confirmed` (seen on 20.4R3.8).
+  - Without it, `confirm_commit` reports on such a device that nothing is pending, and
+    the change rolls back when its timer ends.
+  - With it, a pending commit is recognised by the `commit confirmed, rollback in N mins`
+    comment on the newest commit. Leave it unset for newer releases (verified on
+    24.4R2.21): there the comment stays after the commit is confirmed, so every
+    confirmed commit would look pending. It applies to all devices of the server, so
+    run old and new releases from separate server instances.
 
 ## Configuration
 

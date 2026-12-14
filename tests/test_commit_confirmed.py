@@ -7,7 +7,9 @@ the confirm_commit tool, and the pending-commit guard that keeps a commit
 check from silently confirming a pending `commit confirmed`.
 
 The <get-commit-information> fixtures mirror replies captured from a vSRX
-running Junos 24.4R2.21 (user names and comments changed).
+running Junos 24.4R2.21 (user names and comments changed). The LEGACY_ ones
+mirror replies from a vSRX running Junos 20.4R3.8, which has no
+<commit-confirmed> element.
 """
 
 import asyncio
@@ -101,6 +103,43 @@ ROLLED_BACK = """
 
 NOT_PENDING = ROLLED_BACK
 
+# Junos 20.4R3.8, a commit confirmed inside its window: no marker, only the
+# comment.
+LEGACY_PENDING = """
+<commit-information>
+  <commit-history>
+    <sequence-number>0</sequence-number>
+    <user>netops</user>
+    <client>netconf</client>
+    <date-time seconds="1797264715">2026-12-14 16:11:55 UTC</date-time>
+    <comment>commit confirmed, rollback in 5mins</comment>
+    <log>change under test</log>
+  </commit-history>
+</commit-information>
+"""
+
+# Junos 20.4R3.8 after the confirmation: a new entry 0, and the comment is on
+# entry 1.
+LEGACY_CONFIRMED = """
+<commit-information>
+  <commit-history>
+    <sequence-number>0</sequence-number>
+    <user>netops</user>
+    <client>netconf</client>
+    <date-time seconds="1797264721">2026-12-14 16:12:01 UTC</date-time>
+    <log>confirmed</log>
+  </commit-history>
+  <commit-history>
+    <sequence-number>1</sequence-number>
+    <user>netops</user>
+    <client>netconf</client>
+    <date-time seconds="1797264715">2026-12-14 16:11:55 UTC</date-time>
+    <comment>commit confirmed, rollback in 5mins</comment>
+    <log>change under test</log>
+  </commit-history>
+</commit-information>
+"""
+
 
 def _xml(text):
     return etree.XML(text.strip())
@@ -193,6 +232,42 @@ class CommitConfirmedPendingTests(unittest.TestCase):
 
     def test_empty_history_is_not_pending(self):
         self.assertFalse(self._pending("<commit-information/>"))
+
+    def test_legacy_pending_is_missed_by_default(self):
+        with patch.dict("os.environ", {}, clear=False) as env:
+            env.pop(jmcp.LEGACY_PENDING_ENV, None)
+            self.assertFalse(self._pending(LEGACY_PENDING))
+
+
+class LegacyPendingDetectionTests(unittest.TestCase):
+    """JUNOS_LEGACY_PENDING_DETECTION=1: releases without <commit-confirmed>."""
+
+    def _pending(self, xml_text):
+        dev = MagicMock()
+        dev.rpc.get_commit_information.return_value = _xml(xml_text)
+        with patch.dict("os.environ", {jmcp.LEGACY_PENDING_ENV: "1"}):
+            return jmcp._commit_confirmed_pending(dev)
+
+    def test_comment_on_newest_entry_is_pending(self):
+        self.assertTrue(self._pending(LEGACY_PENDING))
+
+    def test_confirmed_is_not_pending(self):
+        self.assertFalse(self._pending(LEGACY_CONFIRMED))
+
+    def test_rolled_back_is_not_pending(self):
+        self.assertFalse(self._pending(ROLLED_BACK))
+
+    def test_marker_still_counts(self):
+        self.assertTrue(self._pending(PENDING_NO_COMMENT))
+
+    def test_empty_history_is_not_pending(self):
+        self.assertFalse(self._pending("<commit-information/>"))
+
+    def test_other_values_do_not_enable_it(self):
+        dev = MagicMock()
+        dev.rpc.get_commit_information.return_value = _xml(LEGACY_PENDING)
+        with patch.dict("os.environ", {jmcp.LEGACY_PENDING_ENV: "true"}):
+            self.assertFalse(jmcp._commit_confirmed_pending(dev))
 
 
 class LoadAndCommitTests(_DeviceTestCase):
