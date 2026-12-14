@@ -1191,6 +1191,12 @@ def _confirmed_commit_note(router_name: str, confirm_timeout: int | None) -> str
     )
 
 
+# Opt-in for Junos releases whose commit history has no <commit-confirmed>
+# element; see _commit_confirmed_pending.
+LEGACY_PENDING_ENV = "JUNOS_LEGACY_PENDING_DETECTION"
+LEGACY_PENDING_COMMENT = "commit confirmed, rollback in"
+
+
 def _commit_confirmed_pending(dev: Device) -> bool:
     """Return True when the device's latest commit is an unconfirmed `commit confirmed`.
 
@@ -1199,13 +1205,25 @@ def _commit_confirmed_pending(dev: Device) -> bool:
     comment goes in <log>). The <comment>commit confirmed, rollback in N
     mins</comment> text stays on the entry after it is confirmed, so it cannot
     be used. Verified on vSRX 24.4R2.21.
+
+    Older releases do not emit <commit-confirmed> at all (seen on vSRX
+    20.4R3.8). There, confirming a commit or rolling it back adds a new
+    history entry, so the "commit confirmed, rollback in N mins" comment on
+    entry 0 does mean pending. That reading is wrong on releases where the
+    comment stays after confirmation, so it is used only when
+    JUNOS_LEGACY_PENDING_DETECTION=1 is set.
     """
     reply = dev.rpc.get_commit_information()
     latest = reply.find("commit-history")
     if latest is None:
         return False
     marker = latest.findtext("commit-confirmed") or ""
-    return marker.strip() == "rollback pending"
+    if marker.strip() == "rollback pending":
+        return True
+    if os.environ.get(LEGACY_PENDING_ENV) == "1":
+        comment = latest.findtext("comment") or ""
+        return comment.strip().startswith(LEGACY_PENDING_COMMENT)
+    return False
 
 
 def _pending_commit_refusal(router_name: str) -> str:
