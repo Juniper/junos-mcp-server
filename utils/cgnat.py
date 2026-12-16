@@ -48,8 +48,9 @@ PORT_BLOCK_SUMMARY_FILTER = (
     '| match "Pool name|Port-overloading|Max port blocks|recycle|Used/total"'
 )
 
-# Thresholds. Pool/block alarms copy the lab config (raise 80 / clear 60);
-# the others follow the KPI catalog starting points.
+# Thresholds as (warning, critical) percentages. The PBA values mirror a common
+# pool/block alarm config (raise 80 / clear 60); the others are conservative
+# starting points for CGN capacity planning.
 THRESHOLDS = {
     "pba_used_perc": (80, 90),
     "sessions_used_perc": (70, 85),
