@@ -42,6 +42,7 @@ LLM interactions with network equipment.
     - [Token File Format](#token-file-format)
   - [GuardRails for Config Commit](#guardrails-for-config-commit)
   - [GuardRails for Executing Operational Commands](#guardrails-for-executing-operational-commands)
+  - [SRX CGNAT Status Tool](#srx-cgnat-status-tool)
   - [Using MCP Server with Juniper Cloud-Native Router (JCNR)](#using-mcp-server-with-juniper-cloud-native-router-jcnr)
   - [Developer Guide](#developer-guide)
     - [Architecture Overview](#architecture-overview)
@@ -646,6 +647,46 @@ request system zeroize
 ```
 
 This blocks disruptive commands (reboot/power/zeroize class actions) while still allowing read-only operational show commands.
+
+## SRX CGNAT Status Tool
+
+`get_cgnat_status` is a read-only health check for SRX/vSRX source NAT used as
+carrier-grade NAT (port block allocation, deterministic NAT, persistent NAT). It
+never changes configuration: it runs a fixed set of operational commands and
+returns parsed JSON instead of raw CLI text, so an LLM can reason about pool
+exhaustion without scraping output.
+
+Commands it runs (per selected section):
+
+| Section | Commands |
+|---------|----------|
+| `nat_summary` | `show security nat source summary` |
+| `pools` | `show security nat source pool all`, `retrieve-source-nat-pool-information` RPC (used/total PBA blocks) |
+| `port_blocks` | `show security nat source port-block` (summary lines only unless `block_detail` is set, or filtered by `host_ip`) |
+| `deterministic` | `show security nat source deterministic` (requires `host_ip`) |
+| `persistent_nat` | `show security nat source persistent-nat-table summary` |
+| `sessions` | `show security monitoring`, `show security flow session summary`, `show security flow session protocol <tcp\|udp\|icmp\|gre\|esp> summary` |
+| `flow_statistics` | `show security flow statistics` |
+| `log_statistics` | `show security log statistics` |
+| `ha` | `show chassis high-availability information` (MNHA) |
+
+The response contains the parsed sections, a flat `kpis` map, and `findings`
+with a severity (for example a pool above 80% block use, hosts at the maximum
+number of blocks, or session table pressure). KPI names follow the
+[SRX PBA utility MIB](https://github.com/JNPRAutomate/srx-pba-utility-mib) where one
+exists, such as `pba_blocks_<pool>_used_perc` and `session_count_<proto>`, so
+the same names can be used in MCP answers and in SNMP/Prometheus dashboards.
+
+Arguments: `router_name` (required), `sections`, `host_ip`, `block_detail`
+(default `false`; large CGNs can hold hundreds of thousands of blocks),
+`max_rows` (default `50`), `include_raw` (default `false`) and `timeout`.
+
+Example prompt: *"Check CGNAT health on srx-edge-1 and tell me which PBA pools
+are close to exhaustion."*
+
+Tested live against a vSRX 24.4R2 MNHA pair and against captured SRX4700
+24.4R2 output. Parsing lives in `utils/cgnat.py` and is covered by
+`tests/test_cgnat_status.py`.
 
 ## Using MCP Server with Juniper Cloud-Native Router (JCNR)
 

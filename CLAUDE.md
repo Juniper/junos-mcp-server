@@ -38,7 +38,7 @@ docker run --rm -it -v /path/to/devices.json:/app/config/devices.json -p 30030:3
 
 ## Architecture
 
-The server implements 10 MCP tools in `jmcp.py`:
+The server implements 11 MCP tools in `jmcp.py`:
 
 1. **execute_junos_command** - Execute arbitrary CLI commands on routers
 2. **execute_junos_command_batch** - Execute the same command on multiple routers in parallel
@@ -50,6 +50,7 @@ The server implements 10 MCP tools in `jmcp.py`:
 8. **get_router_list** - List available routers from the configuration
 9. **load_and_commit_config** - Apply configuration changes (supports set/text/xml formats); always runs a commit check first, with optional `dry_run` and `confirm_timeout_mins` (commit confirmed)
 10. **confirm_commit** - Confirm a pending commit confirmed so the device does not roll back
+11. **get_cgnat_status** - Read-only SRX CGNAT health: runs fixed `show security nat source ...`, session, flow, log and MNHA commands plus the `retrieve-source-nat-pool-information` RPC, and returns parsed JSON, KPIs named like the SRX PBA utility MIB (`pba_blocks_<pool>_used_perc`, `session_count_<proto>`) and findings. Parsing lives in `utils/cgnat.py`
 
 Device inventory is defined solely by the JSON mapping file loaded and validated at startup. The former `add_device` and `reload_devices` runtime device-management tools were removed for security reasons (see `.commit-logs.txt`): they let any MCP client register attacker-controlled hosts, probe arbitrary IP:port pairs, and swap the device map from arbitrary server file paths.
 
