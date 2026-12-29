@@ -1184,10 +1184,12 @@ def _parse_ignore_warnings(value) -> list[str] | None:
     """Validate an optional ignore_warnings argument for load_and_commit_config.
 
     Returns None when no warnings should be ignored, otherwise a list of
-    non-empty strings. PyEZ matches each one (case-insensitive regex search)
-    against the warning text of the load RPC, so only those warnings are
-    tolerated; errors and any other warning still fail the load. A blanket
-    ``True`` is deliberately not accepted.
+    patterns for PyEZ's ``ignore_warning``. PyEZ runs each one as a
+    case-insensitive regex search on the warning text of the load RPC, so
+    entries are stripped and escaped here to match as literal text: regex
+    wildcards have no effect and an entry can never be an invalid regex.
+    Errors and any other warning still fail the load. A blanket ``True`` and
+    entries without a letter or digit (``.``, ``.*``) are not accepted.
     """
     if value is None:
         return None
@@ -1197,12 +1199,15 @@ def _parse_ignore_warnings(value) -> list[str] | None:
         raise ValueError(
             f"ignore_warnings must be a non-empty list of strings, got {value!r}"
         )
+    patterns = []
     for item in value:
-        if not isinstance(item, str) or not item.strip():
+        if not isinstance(item, str) or not any(c.isalnum() for c in item):
             raise ValueError(
-                f"ignore_warnings entries must be non-empty strings, got {item!r}"
+                "ignore_warnings entries must be strings containing warning "
+                f"text, got {item!r}"
             )
-    return list(value)
+        patterns.append(re.escape(item.strip()))
+    return patterns
 
 
 def _confirmed_commit_note(router_name: str, confirm_timeout: int | None) -> str:
@@ -2420,9 +2425,10 @@ def create_mcp_server() -> Server:
                             "minItems": 1,
                             "description": (
                                 "Warning texts to tolerate when loading, each "
-                                "matched as a case-insensitive regex against "
-                                "the Junos warning (e.g. 'block size is "
-                                "recommended'). Any other warning or any error "
+                                "matched literally (case-insensitive substring, "
+                                "no wildcards or regex) against the Junos "
+                                "warning (e.g. 'block size is recommended'). "
+                                "Any other warning or any error "
                                 "still fails the load. Omit to fail on every "
                                 "warning."
                             ),
