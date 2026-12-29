@@ -23,7 +23,7 @@ if str(ROOT_DIR) not in sys.path:
 import jmcp
 from jnpr.junos.exception import CommitError, RpcError, RpcTimeoutError
 from lxml import etree
-from tests.test_device_data import get_device
+from tests.test_device_data import get_device, mock_candidate_config
 
 CONFIG = "set system host-name foo"
 DIFF = "+ set system host-name foo"
@@ -136,6 +136,7 @@ class _DeviceTestCase(unittest.TestCase):
 
         self.device = MagicMock()
         self.device.connected = True
+        mock_candidate_config(self.device)
         self.set_commit_information(NOT_PENDING)
         mock_device_cls.return_value = self.device
 

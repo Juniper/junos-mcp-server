@@ -59,6 +59,7 @@ Device inventory is defined solely by the JSON mapping file loaded and validated
 - Idle pooled connections are closed after `JMCP_POOL_IDLE_TIMEOUT` seconds (default 300)
 - Connection parameters are prepared by `prepare_connection_params` which handles both password and SSH key authentication
 - Default timeout is 360 seconds for long-running operations
+- `block.cfg` is enforced twice by `load_and_commit_config` and `render_and_apply_j2_template`: `check_config_blocklist` on the submitted text (cheap, `set` lines only), then `check_candidate_blocklist` on the device's candidate after the load (committed vs candidate as `| display inheritance | display set`, so text/xml/`edit`/apply-groups forms are caught). The second check is the guardrail; it fails closed and rolls back.
 - The server uses FastMCP for the MCP protocol implementation
 - Device configurations are loaded from a JSON file at startup
 

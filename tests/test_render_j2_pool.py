@@ -18,7 +18,7 @@ if str(ROOT_DIR) not in sys.path:
 
 import jmcp
 from jnpr.junos.exception import UnlockError
-from tests.test_device_data import get_device
+from tests.test_device_data import get_device, mock_candidate_config
 
 TEMPLATE = "set system host-name {{ name }}"
 VARS = "name: foo"
@@ -31,6 +31,13 @@ def _make_context():
     ctx.warning = AsyncMock()
     ctx.error = AsyncMock()
     return ctx
+
+
+def _make_device():
+    """A connected mock device that answers the candidate blocklist fetches."""
+    device = MagicMock()
+    device.connected = True
+    return mock_candidate_config(device)
 
 
 def _apply_args(**overrides):
@@ -61,8 +68,7 @@ class RenderJ2PoolTests(unittest.TestCase):
     def test_apply_borrows_from_pool_and_keeps_session(
         self, mock_device_cls, mock_config_cls
     ):
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
         mock_device_cls.return_value = mock_device
 
         cu = MagicMock()
@@ -94,8 +100,7 @@ class RenderJ2PoolTests(unittest.TestCase):
         # session may still hold the exclusive config lock, so the handler must
         # drop the transport and the pool must evict it — not hand the locked
         # session to the next borrower.
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
 
         def _close():
             mock_device.connected = False
@@ -125,8 +130,7 @@ class RenderJ2PoolTests(unittest.TestCase):
     def test_dry_run_rolls_back_and_keeps_session(
         self, mock_device_cls, mock_config_cls
     ):
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
         mock_device_cls.return_value = mock_device
 
         cu = MagicMock()

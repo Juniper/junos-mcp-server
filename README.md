@@ -602,15 +602,20 @@ The `.tokens` file stores tokens in JSON format:
 
 ## GuardRails for Config Commit
 
-The `load_and_commit_config` tool now includes a pre-commit guardrail check that validates the submitted candidate configuration against patterns in `block.cfg` before any device commit actions are attempted.
+The `load_and_commit_config` and `render_and_apply_j2_template` tools check every configuration change against the patterns in `block.cfg` before any commit check or commit, dry runs included. The check runs twice:
+
+1. **On the submitted text, before any device is touched.** Each line of the submitted (or rendered) configuration is normalized and matched against the patterns. This is a fast fail for the obvious `set ...` case and it never opens a connection.
+2. **On the device's candidate, after the load.** The server reads the committed and the candidate configuration as `show configuration | display inheritance | display set`, diffs them, and matches the resulting statements. This is the real guardrail: it sees the change as the device would commit it, whatever form it was submitted in: `set`, `text` or `xml` format, an `edit` context, `groups` plus `apply-groups`, or a combined line such as `set system login user bob class super-user authentication ...`. The `groups` hierarchy is diffed as well, with the `groups <name>` prefix stripped, so a blocked statement planted in an applied group is caught even when a directly configured statement currently overrides it (it would otherwise sit dormant and take effect once the direct statement is removed). Statements removed from the candidate are checked as `delete ...` (a removed `deactivate` as `activate ...`), so a pattern like `delete system root-authentication` blocks removals too. On a match the candidate is rolled back, nothing is committed, and the response names the offending statement.
+
+The candidate check fails closed: if `block.cfg` or the device's configuration cannot be read, the commit is refused and the candidate rolled back. When `block.cfg` has no patterns the device is not queried.
 
 ### How it works
 
 - Each non-comment line in `block.cfg` is treated as a blocked pattern.
-- Pattern matching is done against normalized config lines from the submitted `config_text`.
+- Pattern matching is done against normalized `set`-style config lines: the submitted text first, then the device's resolved candidate changes.
 - Patterns support regex tokens (for example to match dynamic usernames).
 - Literal keyword tokens also match non-empty Junos CLI abbreviations, so `set sys root-auth` matches `set system root-authentication`.
-- If any line matches, the request is rejected and **no configuration is loaded or committed**.
+- If any line matches, the request is rejected and **nothing is committed**.
 
 ### Example `block.cfg`
 

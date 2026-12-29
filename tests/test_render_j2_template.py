@@ -22,7 +22,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import jmcp
-from tests.test_device_data import get_device
+from tests.test_device_data import get_device, mock_candidate_config
 
 TEMPLATE = "set system host-name {{ name }}"
 VARS = "name: foo"
@@ -39,6 +39,13 @@ def _make_context():
 
 def _run(args):
     return asyncio.run(jmcp.handle_render_and_apply_j2_template(args, _make_context()))
+
+
+def _make_device():
+    """A connected mock device that answers the candidate blocklist fetches."""
+    device = MagicMock()
+    device.connected = True
+    return mock_candidate_config(device)
 
 
 def _apply_args(**overrides):
@@ -187,8 +194,7 @@ class RenderApplyTests(unittest.TestCase):
     def test_timeout_argument_reaches_connection_and_commit(
         self, mock_device_cls, mock_config_cls
     ):
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
         mock_device_cls.return_value = mock_device
         cu = _make_cu()
         mock_config_cls.return_value = _make_config_cm(cu)
@@ -207,8 +213,7 @@ class RenderApplyTests(unittest.TestCase):
     @patch("jmcp.Config")
     @patch("jmcp.Device")
     def test_junos_timeout_env_fallback(self, mock_device_cls, mock_config_cls):
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
         mock_device_cls.return_value = mock_device
         cu = _make_cu()
         mock_config_cls.return_value = _make_config_cm(cu)
@@ -229,8 +234,7 @@ class RenderApplyTests(unittest.TestCase):
     def test_xml_config_autodetected_and_loaded_as_xml(
         self, mock_device_cls, mock_config_cls
     ):
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
         mock_device_cls.return_value = mock_device
         cu = _make_cu()
         mock_config_cls.return_value = _make_config_cm(cu)
@@ -257,8 +261,7 @@ class RenderApplyTests(unittest.TestCase):
         # "statement not found" warning, which PyEZ escalates into
         # ConfigLoadError unless suppressed — a re-run of a delete template
         # must report "no changes", not an error.
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
         mock_device_cls.return_value = mock_device
         cu = _make_cu(diff=None)
         mock_config_cls.return_value = _make_config_cm(cu)
@@ -279,8 +282,7 @@ class RenderApplyTests(unittest.TestCase):
         devices_by_host = {}
 
         def _device_factory(**kwargs):
-            dev = MagicMock()
-            dev.connected = True
+            dev = _make_device()
             devices_by_host[kwargs["host"]] = dev
             return dev
 
@@ -317,8 +319,7 @@ class RenderApplyTests(unittest.TestCase):
         devices_by_host = {}
 
         def _device_factory(**kwargs):
-            dev = MagicMock()
-            dev.connected = True
+            dev = _make_device()
 
             def _close(_dev=dev):
                 _dev.connected = False
@@ -362,8 +363,7 @@ class RenderApplyTests(unittest.TestCase):
     ):
         # If the dry-run rollback fails, the pooled session still holds the
         # uncommitted candidate config — it must be evicted, not reused.
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
 
         def _close():
             mock_device.connected = False
@@ -389,8 +389,7 @@ class RenderApplyTests(unittest.TestCase):
     def test_no_diff_reports_no_changes_and_skips_commit(
         self, mock_device_cls, mock_config_cls
     ):
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
         mock_device_cls.return_value = mock_device
         cu = _make_cu(diff=None)
         mock_config_cls.return_value = _make_config_cm(cu)
@@ -405,8 +404,7 @@ class RenderApplyTests(unittest.TestCase):
     def test_failed_commit_check_rolls_back_without_commit(
         self, mock_device_cls, mock_config_cls
     ):
-        mock_device = MagicMock()
-        mock_device.connected = True
+        mock_device = _make_device()
         mock_device_cls.return_value = mock_device
         cu = _make_cu()
         cu.commit_check.return_value = False
