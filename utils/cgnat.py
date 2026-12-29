@@ -69,6 +69,10 @@ _ERROR_PREFIXES = (
 )
 
 
+class PoolBlocksError(Exception):
+    """A pool's block counts could not be read; the other pools still can."""
+
+
 def _is_error(text: str) -> bool:
     lowered = (text or "").strip().lower()
     return lowered.startswith(_ERROR_PREFIXES) or "\nsyntax error" in lowered
@@ -101,16 +105,36 @@ def _perc(used, total) -> Optional[float]:
     return round(100.0 * used / total, 2)
 
 
-def parse_kv(text: str) -> dict:
-    """Parse ``Key: value`` / ``Key : value`` lines into a flat dict."""
+def parse_kv(text: str, sum_repeated: bool = False) -> dict:
+    """Parse ``Key: value`` / ``Key : value`` lines into a flat dict.
+
+    A repeated key keeps its first value, or with ``sum_repeated`` the sum of
+    its integer values. Use that for counters that multi-SPU platforms print
+    once per FPC/PIC ("Flow Statistics of FPC0 PIC1:"). Some (e.g. SRX5800)
+    also print the chassis totals ("Flow Statistics Summary:"); those values
+    are then used as is instead of being added to the sum.
+    """
     result = {}
+    summary = {}
+    in_summary = False
     for line in (text or "").splitlines():
+        if sum_repeated and re.match(r"^\s*[A-Za-z].*:\s*$", line):  # block header
+            in_summary = bool(re.search(r"\bsummary\s*:\s*$", line, re.I))
+            continue
         m = re.match(r"^\s*([A-Za-z][A-Za-z0-9 /()_.\-]*?)\s*:\s*(\S.*?)\s*$", line)
         if not m:
             continue
         key = _norm_key(m.group(1))
-        if key and key not in result:
-            result[key] = _num(m.group(2))
+        if not key:
+            continue
+        value = _num(m.group(2))
+        if in_summary:
+            summary[key] = value
+        elif key not in result:
+            result[key] = value
+        elif sum_repeated and isinstance(result[key], int) and isinstance(value, int):
+            result[key] += value
+    result.update(summary)
     return result
 
 
@@ -501,7 +525,7 @@ def _parse_section(section: str, outputs: dict) -> dict:
     if section == "deterministic":
         return {"pools": parse_port_blocks(outputs["deterministic"])}
     if section == "persistent_nat":
-        return parse_kv(outputs["summary"])
+        return parse_kv(outputs["summary"], sum_repeated=True)
     if section == "sessions":
         parsed = {
             "monitoring": parse_security_monitoring(outputs.get("monitoring", "")),
@@ -517,7 +541,7 @@ def _parse_section(section: str, outputs: dict) -> dict:
             )
         return parsed
     if section == "flow_statistics":
-        return parse_kv(outputs["statistics"])
+        return parse_kv(outputs["statistics"], sum_repeated=True)
     if section == "log_statistics":
         return {"modules": parse_log_statistics(outputs["statistics"])}
     if section == "ha":
@@ -538,13 +562,14 @@ def collect_cgnat_status(
 
     ``run`` takes a CLI command and returns its text output (or an error
     string). Sections that fail are reported under ``errors`` and skipped;
-    the rest still return.
+    the rest still return. An exception from ``run`` aborts the collection.
 
     ``pool_blocks``, when given, takes a pool name and returns
     ``(used_blocks, total_blocks)`` from the ``retrieve-source-nat-pool-
     information`` RPC (``source-pool-blk-used`` / ``source-pool-blk-total``),
     the same source the srx-pba-utility-mib script (pba-umib.py) reads. Those
-    values then back the ``pba_blocks_*`` KPIs.
+    values then back the ``pba_blocks_*`` KPIs. A :class:`PoolBlocksError`
+    is reported for that pool only; any other exception aborts the collection.
     """
     commands = build_commands(sections, host_ip=host_ip, block_detail=block_detail)
     result: dict = {"sections": {}, "errors": {}, "commands": {}}
@@ -593,7 +618,7 @@ def _collect_pool_blocks(result: dict, pool_blocks: Callable) -> None:
     for name in names:
         try:
             value = pool_blocks(name)
-        except Exception as e:  # report, keep the text-derived numbers
+        except PoolBlocksError as e:  # report, keep the text-derived numbers
             result["errors"].setdefault("pool_blocks_rpc", {})[name] = str(e)[:300]
             continue
         if value is None:
@@ -616,17 +641,12 @@ def _trim_rows(result: dict, max_rows: int) -> None:
 # ---------------------------------------------------------------- KPIs
 
 
-def derive_kpis(sections: dict) -> dict:
-    """Flatten the parsed sections into the KPI names used by SRX_CGN.docx.
+def _merge_pool_blocks(sections: dict) -> dict[str, tuple]:
+    """Return {pool: (used_blocks, total_blocks)} from every source.
 
-    PBA and session keys reuse the utility-MIB names from the TechPost
-    (``pba_blocks_<pool>_total`` etc., ``session_count_<proto>``) so a
-    dashboard or report built on that document can use either source.
+    The RPC values (as pba-umib.py reads them) win over the port-block text,
+    which wins over ``pool all``.
     """
-    kpis: dict = {}
-    # Per-pool block counts: the RPC values (as pba-umib.py reads them) win
-    # over the port-block text. Percentages are rounded up to whole numbers
-    # exactly like the script, so dashboards can mix both sources.
     blocks: dict[str, tuple] = {}
     for pool in sections.get("port_blocks", {}).get("pools", []):
         if pool.get("used_blocks") is not None and pool.get("total_blocks"):
@@ -637,6 +657,20 @@ def derive_kpis(sections: dict) -> dict:
     for name, value in sections.get("pool_blocks_rpc", {}).items():
         if value.get("total_blocks"):
             blocks[name] = (value["used_blocks"], value["total_blocks"])
+    return blocks
+
+
+def derive_kpis(sections: dict) -> dict:
+    """Flatten the parsed sections into the KPI names used by SRX_CGN.docx.
+
+    PBA and session keys reuse the utility-MIB names from the TechPost
+    (``pba_blocks_<pool>_total`` etc., ``session_count_<proto>``) so a
+    dashboard or report built on that document can use either source.
+    """
+    kpis: dict = {}
+    # Percentages are rounded up to whole numbers exactly like pba-umib.py, so
+    # dashboards can mix both sources.
+    blocks = _merge_pool_blocks(sections)
     for pool in sections.get("port_blocks", {}).get("pools", []):
         if "hosts_at_max_blocks" in pool:
             kpis[f"pba_hosts_at_max_{pool['pool']}"] = pool["hosts_at_max_blocks"]
@@ -726,20 +760,25 @@ def evaluate_findings(sections: dict, kpis: dict) -> list[dict]:
     skill = "srx-nat skill, troubleshooting matrix"
     techpost = "SRX_CGN.docx"
 
-    for pool in sections.get("port_blocks", {}).get("pools", []):
-        name = pool["pool"]
-        level = _level(pool.get("used_perc"), THRESHOLDS["pba_used_perc"])
+    # Same merged counts and percentage as the pba_blocks_* KPIs, so a finding
+    # and its KPI always agree.
+    for name, (used, total) in _merge_pool_blocks(sections).items():
+        used_perc = kpis.get(f"pba_blocks_{name}_used_perc")
+        level = _level(used_perc, THRESHOLDS["pba_used_perc"])
         if level:
             findings.append(
                 _finding(
                     level,
                     "pba_pool_utilization",
-                    f"Pool {name}: {pool['used_blocks']}/{pool['total_blocks']} "
-                    f"port blocks in use ({pool['used_perc']}%). Add public IPs or "
-                    "tune block size / max blocks / recycle timeout.",
+                    f"Pool {name}: {used}/{total} port blocks in use "
+                    f"({used_perc}%). Add public IPs or tune block size / max "
+                    "blocks / recycle timeout.",
                     skill,
                 )
             )
+
+    for pool in sections.get("port_blocks", {}).get("pools", []):
+        name = pool["pool"]
         if pool.get("hosts_at_max_blocks"):
             findings.append(
                 _finding(

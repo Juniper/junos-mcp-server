@@ -16,6 +16,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import jmcp
+from jnpr.junos.exception import ConnectClosedError, RpcError, RpcTimeoutError
 from tests.test_device_data import get_device
 from utils import cgnat
 
@@ -224,6 +225,79 @@ class CgnatParserTests(unittest.TestCase):
             cgnat.parse_session_summary(FLOW_SUMMARY)["invalidated_sessions"], 3597
         )
 
+    def test_flow_statistics_sum_spus(self):
+        text = (
+            "Flow Statistics of FPC0 PIC0:\n"
+            "    Packets received: 1000\n"
+            "    Services-offload packets processed: 9000\n"
+            "    Fragment packets: 10\n"
+            "Flow Statistics of FPC0 PIC1:\n"
+            "    Packets received: 5000\n"
+            "    Services-offload packets processed: 1000\n"
+            "    Fragment packets: 50\n"
+        )
+        status = cgnat.collect_cgnat_status(
+            fake_run({"show security flow statistics": text}),
+            sections=["flow_statistics"],
+        )
+        flow = status["sections"]["flow_statistics"]
+        self.assertEqual(flow["packets_received"], 6000)
+        self.assertEqual(flow["services_offload_packets_processed"], 10000)
+        self.assertEqual(status["kpis"]["services_offload_share_perc"], 62.5)
+        self.assertEqual(status["kpis"]["fragment_share_perc"], 1.0)
+
+    def test_flow_statistics_chassis_summary_not_added(self):
+        # SRX5800 layout: one block per SPU, then the chassis totals.
+        text = (
+            "  Flow Statistics of FPC1 PIC0:\n"
+            "    Current sessions: 0\n"
+            "    Packets received: 0\n"
+            "    Services-offload packets processed: 0\n\n"
+            "  Flow Statistics of FPC1 PIC1:\n"
+            "    Current sessions: 30\n"
+            "    Packets received: 1000\n"
+            "    Services-offload packets processed: 9000\n\n"
+            "  Flow Statistics of FPC3 PIC0:\n"
+            "    Current sessions: 20\n"
+            "    Packets received: 5000\n"
+            "    Services-offload packets processed: 1000\n\n"
+            "  Flow Statistics Summary:\n"
+            "    System total valid sessions: 48\n"
+            "    Packets received: 6000\n"
+            "    Services-offload packets processed: 10000\n"
+        )
+        self.assertEqual(
+            cgnat.parse_kv(text, sum_repeated=True),
+            {
+                "current_sessions": 50,
+                "packets_received": 6000,
+                "services_offload_packets_processed": 10000,
+                "system_total_valid_sessions": 48,
+            },
+        )
+
+    def test_flow_statistics_single_spu_unchanged(self):
+        self.assertEqual(
+            cgnat.parse_kv(FLOW_STATS, sum_repeated=True), cgnat.parse_kv(FLOW_STATS)
+        )
+
+    def test_persistent_nat_sums_spus(self):
+        status = cgnat.collect_cgnat_status(
+            fake_run(
+                {
+                    "show security nat source persistent-nat-table summary": (
+                        "binding total : 1000\nbinding in use : 900\n"
+                        "binding total : 1000\nbinding in use : 100\n"
+                    )
+                }
+            ),
+            sections=["persistent_nat"],
+        )
+        kpis = status["kpis"]
+        self.assertEqual(kpis["persistent_nat_bindings_total"], 2000)
+        self.assertEqual(kpis["persistent_nat_bindings_in_use"], 1000)
+        self.assertEqual(kpis["persistent_nat_bindings_used_perc"], 50.0)
+
     def test_ha(self):
         ha = cgnat.parse_ha_information(HA_INFO)
         self.assertEqual(ha["peer_conn_state"], "UP")
@@ -283,7 +357,7 @@ class CgnatCollectTests(unittest.TestCase):
         def pool_blocks(name):
             calls.append(name)
             if name == "src-nat64-1":
-                raise RuntimeError("rpc failed")
+                raise cgnat.PoolBlocksError("rpc failed")
             return (100, 1000)
 
         status = cgnat.collect_cgnat_status(
@@ -296,6 +370,40 @@ class CgnatCollectTests(unittest.TestCase):
         # failed RPC keeps the text numbers for that pool
         self.assertEqual(kpis["pba_blocks_src-nat64-1_total"], 65536)
         self.assertIn("src-nat64-1", status["errors"]["pool_blocks_rpc"])
+
+    def _utilization(self, status):
+        return [
+            (f["severity"], f["message"].split(":")[0])
+            for f in status["findings"]
+            if f["check"] == "pba_pool_utilization"
+        ]
+
+    def test_full_pool_found_from_pool_all_only(self):
+        full = POOL_ALL.replace(
+            "Address range ",
+            "Used/total port blocks     : 2000/2016\nAddress range ",
+            1,
+        )
+        for sections in (["pools"], ["pools", "port_blocks"]):
+            with self.subTest(sections=sections):  # port-block fails in the second
+                status = cgnat.collect_cgnat_status(
+                    fake_run({"show security nat source pool all": full}),
+                    sections=sections,
+                )
+                self.assertEqual(
+                    status["kpis"]["pba_blocks_CGN-PBA-POOL_used_perc"], 100
+                )
+                self.assertEqual(
+                    self._utilization(status), [("critical", "Pool CGN-PBA-POOL")]
+                )
+
+    def test_pool_finding_follows_rpc_counts(self):
+        # The text says 729/864 (warning) for src-pba-14 and 0 for src-nat64-1.
+        counts = {"src-nat64-1": (950, 1000), "src-pba-14": (1, 1000)}
+        status = cgnat.collect_cgnat_status(
+            fake_run(ALL_OUTPUTS), sections=["port_blocks"], pool_blocks=counts.get
+        )
+        self.assertEqual(self._utilization(status), [("critical", "Pool src-nat64-1")])
 
     def test_failed_section_is_reported_not_parsed(self):
         outputs = dict(ALL_OUTPUTS)
@@ -356,6 +464,78 @@ class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sent)
         self.assertTrue(all(c.startswith("show ") for c in sent))
         self.assertIn("show security nat source port-block host-ip 10.5.0.6", sent)
+
+    def _device(self, cli_error=None, rpc_error=None):
+        device = MagicMock()
+        run = fake_run(ALL_OUTPUTS)
+
+        def fail(error):
+            if isinstance(error, ConnectClosedError):
+                device.connected = False  # as PyEZ does
+            raise error
+
+        def cli(command, warning=False):
+            return fail(cli_error) if cli_error else run(command)
+
+        def rpc(**kwargs):
+            return fail(rpc_error)
+
+        device.cli.side_effect = cli
+        device.rpc.retrieve_source_nat_pool_information.side_effect = rpc
+        return device
+
+    async def _status_text(self):
+        result = await jmcp.handle_get_cgnat_status(
+            {"router_name": "srx1"}, context=MagicMock()
+        )
+        self.assertEqual(len(result), 1)
+        return result
+
+    @patch("jmcp.Device")
+    async def test_dead_session_stops_and_is_evicted(self, mock_device_class):
+        def errors():
+            dev = MagicMock()
+            return RpcTimeoutError(dev, "cmd", 360), ConnectClosedError(dev)
+
+        for where in ("cli", "rpc"):
+            for error in errors():
+                with self.subTest(where=where, error=type(error).__name__):
+                    jmcp.connection_pool.close_all(shutdown=False)
+                    dead = self._device(**{f"{where}_error": error})
+                    healthy = self._device(rpc_error=RpcError())
+                    mock_device_class.side_effect = [dead, healthy]
+
+                    result = await self._status_text()
+                    self.assertTrue(jmcp._is_error_content(result), result[0].text)
+                    failing = (
+                        dead.cli
+                        if where == "cli"
+                        else dead.rpc.retrieve_source_nat_pool_information
+                    )
+                    self.assertEqual(failing.call_count, 1)
+                    dead.close.assert_called()
+
+                    # The next call opens a fresh session.
+                    json.loads((await self._status_text())[0].text)
+                    healthy.cli.assert_called()
+
+    @patch("jmcp.Device")
+    async def test_unsupported_command_does_not_hide_the_rest(self, mock_device_class):
+        device = self._device(rpc_error=RpcError())
+        run = fake_run(ALL_OUTPUTS)
+
+        def cli(command, warning=False):
+            if command == "show security log statistics":
+                raise RpcError()
+            return run(command)
+
+        device.cli.side_effect = cli
+        mock_device_class.return_value = device
+        payload = json.loads((await self._status_text())[0].text)
+        self.assertIn("log_statistics", payload["errors"])
+        self.assertIn("src-pba-14", payload["errors"]["pool_blocks_rpc"])
+        self.assertIn("ha", payload["sections"])
+        self.assertEqual(payload["kpis"]["pba_blocks_src-pba-14_used"], 729)
 
     async def test_handler_validates_input(self):
         ctx = MagicMock()

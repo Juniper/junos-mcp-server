@@ -46,6 +46,7 @@ from jnpr.junos.exception import (
     ConfigLoadError,
     CommitError,
     LockError,
+    RpcError,
     RpcTimeoutError,
 )
 from jnpr.junos.utils.config import Config
@@ -2002,25 +2003,42 @@ async def handle_confirm_commit(
 
 
 def _collect_cgnat_status(router_name: str, timeout: int, options: dict) -> dict:
-    """Run the fixed CGNAT show commands over one pooled connection."""
+    """Run the fixed CGNAT show commands over one pooled connection.
+
+    Only an RpcError (e.g. a command this platform does not support) is
+    tolerated and reported per command. A timeout or a lost connection
+    propagates, so the remaining commands are not sent over a dead session and
+    the pool evicts it. RpcTimeoutError subclasses RpcError, hence the
+    explicit re-raise.
+    """
     with connection_pool.get_connection(router_name, timeout) as junos_device:
 
         def run(command: str) -> str:
             try:
                 return junos_device.cli(command, warning=False)
-            except Exception as e:  # one failing command must not hide the rest
+            except RpcTimeoutError:
+                raise
+            except RpcError as e:  # unsupported here must not hide the rest
                 return f"Error: {e}"
 
         def pool_blocks(pool_name: str):
             # Same RPC and fields as JNPRAutomate/srx-pba-utility-mib pba-umib.py
-            reply = junos_device.rpc.retrieve_source_nat_pool_information(
-                normalize=True, pool_name=pool_name
-            )
+            try:
+                reply = junos_device.rpc.retrieve_source_nat_pool_information(
+                    normalize=True, pool_name=pool_name
+                )
+            except RpcTimeoutError:
+                raise
+            except RpcError as e:
+                raise cgnat.PoolBlocksError(str(e)) from e
             used = reply.findtext(".//source-pool-blk-used")
             total = reply.findtext(".//source-pool-blk-total")
             if used is None or total is None:
                 return None
-            return int(used), int(total)
+            try:
+                return int(used), int(total)
+            except ValueError as e:
+                raise cgnat.PoolBlocksError(str(e)) from e
 
         return cgnat.collect_cgnat_status(run, pool_blocks=pool_blocks, **options)
 
