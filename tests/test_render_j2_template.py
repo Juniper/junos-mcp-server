@@ -156,6 +156,10 @@ class RenderApplyTests(unittest.TestCase):
             "router3": get_device("router3"),
         }
         jmcp.connection_pool.close_all(shutdown=False)
+        # The bare mock devices have no commit history to parse.
+        pending = patch("jmcp._commit_confirmed_pending", return_value=False)
+        pending.start()
+        self.addCleanup(pending.stop)
 
     def tearDown(self):
         jmcp.devices = self._orig_devices
