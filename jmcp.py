@@ -38,7 +38,9 @@ from typing import Any, Dict, Generic, Literal
 import anyio
 import mcp.types as types
 import yaml
-from jinja2 import Environment, StrictUndefined, TemplateError
+from jinja2 import StrictUndefined, TemplateError
+from jinja2.exceptions import SecurityError
+from jinja2.sandbox import SandboxedEnvironment
 from jnpr.junos import Device
 from jnpr.junos.exception import (
     ConnectError,
@@ -1463,7 +1465,14 @@ async def handle_render_and_apply_j2_template(
 
     try:
         await context.info("Rendering Jinja2 template...")
-        env = Environment(
+        # template_content is caller-controlled input, not an operator-authored
+        # file, so it must be rendered in Jinja2's sandbox. A plain Environment
+        # lets a template walk ''.__class__.__mro__ / cycler.__init__.__globals__
+        # to os/subprocess/open and run code or read devices.json on the server
+        # (SSTI -> RCE). The sandbox refuses unsafe attribute access with
+        # SecurityError; variables come from yaml.safe_load, so they are plain
+        # data and need nothing the sandbox forbids.
+        env = SandboxedEnvironment(
             trim_blocks=True,
             lstrip_blocks=True,
             autoescape=False,
@@ -1471,6 +1480,12 @@ async def handle_render_and_apply_j2_template(
         )
         rendered_config = env.from_string(template_content).render(variables)
         await context.debug(f"Rendered configuration:\n{rendered_config}")
+    except SecurityError as e:
+        log.warning("Rejected unsafe Jinja2 template: %s", e)
+        return _error(
+            "❌ Error: template rejected by the Jinja2 sandbox. Templates may only "
+            f"use plain variables, filters, loops and conditionals: {e}"
+        )
     except TemplateError as e:
         # StrictUndefined turns a variable missing from vars_content into an
         # UndefinedError here, instead of silently rendering an empty string
@@ -2239,7 +2254,12 @@ def create_mcp_server() -> Server:
                         },
                         "template_content": {
                             "type": "string",
-                            "description": "Jinja2 template content as a string.",
+                            "description": (
+                                "Jinja2 template content as a string. Rendered in a "
+                                "sandboxed environment: plain variables, filters, loops "
+                                "and conditionals only; attribute access to Python "
+                                "internals is rejected."
+                            ),
                         },
                         "vars_content": {
                             "type": "string",

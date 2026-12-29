@@ -1,4 +1,8 @@
 # Core dependencies for Junos MCP Server
+# jinja2 is a direct dependency (render_and_apply_j2_template renders
+# caller-supplied templates in SandboxedEnvironment); 3.1.6 fixes the known
+# sandbox bypasses (CVE-2024-56201, CVE-2024-56326, CVE-2025-27516)
+jinja2>=3.1.6
 junos-eznc>=2.7.4
 jxmlease>=1.0.3
 lxml>=6.0.0

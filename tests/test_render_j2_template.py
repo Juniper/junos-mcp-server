@@ -424,3 +424,60 @@ class RenderApplyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SandboxTests(unittest.TestCase):
+    """template_content is caller-controlled, so it renders in Jinja2's
+    sandbox. These probes are the classic SSTI -> RCE chains; each must be
+    rejected before anything is rendered, even with apply_config=false."""
+
+    def _render(self, template):
+        return _run({"template_content": template, "vars_content": VARS})[0].text
+
+    def test_mro_walk_is_rejected(self):
+        text = self._render("{{ ''.__class__.__mro__[1].__subclasses__() }}")
+        self.assertIn("rejected by the Jinja2 sandbox", text)
+        self.assertNotIn("<class", text)
+
+    def test_global_function_globals_walk_is_rejected(self):
+        text = self._render(
+            "{{ cycler.__init__.__globals__.os.popen('echo PWNED').read() }}"
+        )
+        self.assertIn("rejected by the Jinja2 sandbox", text)
+        self.assertNotIn("PWNED", text)
+
+    def test_attr_filter_bypass_is_rejected(self):
+        text = self._render(
+            "{{ ''|attr('__class__')|attr('__mro__')|list|last|attr('__subclasses__')() }}"
+        )
+        self.assertNotIn("<class", text)
+        self.assertTrue(text.startswith("❌ Error"), text)
+
+    def test_builtins_via_self_are_rejected(self):
+        text = self._render(
+            "{{ self.__init__.__globals__.__builtins__.open('/etc/hostname').read() }}"
+        )
+        self.assertTrue(text.startswith("❌ Error"), text)
+
+    @patch("jmcp.Device")
+    def test_ordinary_templates_still_render(self, mock_device_cls):
+        template = (
+            "{% for intf in interfaces %}\n"
+            'set interfaces {{ intf.name }} description "{{ intf.desc | upper }}"\n'
+            "{% if intf.mtu is defined %}"
+            "set interfaces {{ intf.name }} mtu {{ intf.mtu }}\n"
+            "{% endif %}"
+            "{% endfor %}"
+        )
+        variables = (
+            "interfaces:\n"
+            "  - {name: ge-0/0/0, desc: uplink, mtu: 9000}\n"
+            "  - {name: ge-0/0/1, desc: access}\n"
+        )
+        text = _run({"template_content": template, "vars_content": variables})[0].text
+        self.assertIn("✅ Template rendered successfully", text)
+        self.assertIn('set interfaces ge-0/0/0 description "UPLINK"', text)
+        self.assertIn("set interfaces ge-0/0/0 mtu 9000", text)
+        self.assertIn('set interfaces ge-0/0/1 description "ACCESS"', text)
+        self.assertNotIn("ge-0/0/1 mtu", text)
+        mock_device_cls.assert_not_called()

@@ -45,7 +45,7 @@ The server implements 10 MCP tools in `jmcp.py`:
 3. **execute_junos_pfe_command** - Execute a PFE (packet forwarding engine) command on an FPC
 4. **get_junos_config** - Retrieve device configuration (uses `show configuration | display inheritance no-comments`)
 5. **junos_config_diff** - Compare configuration versions (rollback comparison)
-6. **render_and_apply_j2_template** - Render a Jinja2 template and load/commit it
+6. **render_and_apply_j2_template** - Render a Jinja2 template (in `jinja2.sandbox.SandboxedEnvironment`, since `template_content` is caller-controlled) and load/commit it
 7. **gather_device_facts** - Collect device information using PyEZ facts
 8. **get_router_list** - List available routers from the configuration
 9. **load_and_commit_config** - Apply configuration changes (supports set/text/xml formats); always runs a commit check first, with optional `dry_run` and `confirm_timeout_mins` (commit confirmed)

@@ -5,6 +5,9 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    # direct dependency: templates are rendered in jinja2's sandbox; 3.1.6
+    # fixes the known sandbox bypasses (CVE-2024-56201/56326, CVE-2025-27516)
+    "jinja2>=3.1.6",
     "junos-eznc>=2.7.4",
     "jxmlease>=1.0.3",
     "lxml>=6.0.0",
