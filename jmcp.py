@@ -2206,11 +2206,16 @@ async def handle_load_and_commit_config(
                         timeout=timeout,
                     )
                     config_util.unlock()
-                    return (
+                    done = (
                         "Configuration successfully loaded and "
-                        f"committed on {router_name}. Changes:\n{diff}"
-                        + _confirmed_commit_note(router_name, confirm_timeout)
+                        f"committed on {router_name}."
                     )
+                    note = _confirmed_commit_note(router_name, confirm_timeout)
+                    if diff_format == "xml" and note:
+                        # Keep the XML last, so that everything after
+                        # "Changes:" parses as one document.
+                        return f"{done}{note}\n\nChanges:\n{diff}"
+                    return f"{done} Changes:\n{diff}{note}"
                 except Exception as e:
                     try:
                         config_util.rollback()

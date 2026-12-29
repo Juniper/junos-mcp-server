@@ -649,7 +649,7 @@ This protects common high-risk configuration areas (for example, root authentica
 </configuration>
 ```
 
-Every changed element comes with its full hierarchy and an `operation` attribute, so a client that applies its own rules to a change (an approval step, a policy proxy) does not have to parse the indented text patch. If the device does not return an XML comparison, the call fails, the candidate is rolled back and nothing is committed.
+Every changed element comes with its full hierarchy and an `operation` attribute, so a client that applies its own rules to a change (an approval step, a policy proxy) does not have to parse the indented text patch. The XML is always the last thing in the reply, so everything after `Changes:` parses as one document; the reminder of a commit made with `confirm_timeout_mins` comes before it. If the device does not return an XML comparison, the call fails, the candidate is rolled back and nothing is committed.
 
 ## GuardRails for Executing Operational Commands
 

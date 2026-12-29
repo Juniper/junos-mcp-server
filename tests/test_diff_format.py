@@ -101,9 +101,25 @@ class DiffFormatTests(_DeviceTestCase):
         self.cu.commit.side_effect = lambda *a, **k: order.append("commit")
         text = self._run(diff_format="xml", confirm_timeout_mins=5)
         self.assertIn("successfully loaded and committed", text)
-        self.assertIn('operation="create"', text)
-        self.assertIn("pending confirmation", text)
         self.assertEqual(order, ["diff", "commit"])
+
+    def test_commit_result_ends_in_parseable_xml(self):
+        for confirm in (None, 5):
+            with self.subTest(confirm_timeout_mins=confirm):
+                text = self._run(diff_format="xml", confirm_timeout_mins=confirm)
+                before, changes = text.split("Changes:\n", 1)
+                root = etree.XML(changes)
+                self.assertEqual(
+                    root.find("protocols/bgp/group").get("operation"), "create"
+                )
+                self.assertIn("successfully loaded and committed", before)
+                self.assertEqual("pending confirmation" in before, confirm is not None)
+
+    def test_text_commit_keeps_the_note_after_the_changes(self):
+        text = self._run(confirm_timeout_mins=5)
+        changes = text.split("Changes:\n", 1)[1]
+        self.assertTrue(changes.startswith(DIFF))
+        self.assertIn("pending confirmation", changes)
 
     def test_no_changes_does_not_ask_for_the_xml_diff(self):
         self.cu.diff.return_value = None
