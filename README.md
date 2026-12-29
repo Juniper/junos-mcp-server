@@ -629,7 +629,8 @@ This protects common high-risk configuration areas (for example, root authentica
 
 ## GuardRails for Executing Operational Commands
 
-The `execute_junos_command` and `execute_junos_command_batch` tools now include command guardrails using `block.cmd`.
+The `execute_junos_command`, `execute_junos_command_formatted`, and
+`execute_junos_command_batch` tools use command guardrails from `block.cmd`.
 
 ### How it works
 
@@ -651,6 +652,34 @@ request system zeroize
 ```
 
 This blocks disruptive commands (reboot/power/zeroize class actions) while still allowing read-only operational show commands.
+
+### XML and JSON command output
+
+Use `execute_junos_command_formatted` to request the device's XML or JSON response.
+The tool was previously named `execute_junos_command_xml`; update existing
+clients to use the new name. The `format` argument defaults to `xml`:
+
+```python
+result = await session.call_tool(
+    "execute_junos_command_formatted",
+    arguments={
+        "router_name": "router1",
+        "command": "show system information | display json",
+        "format": "json",
+        "timeout": 360,
+    },
+)
+if result.isError:
+    raise RuntimeError(result.content[0].text)
+print(result.content[0].text)
+```
+
+The optional `| display xml` or `| display json` suffix must match `format` and
+is removed before execution; other pipe filters are not supported. The device
+determines the response structure: commands without structured XML may return
+text within an XML element. JSON support depends on the device and command.
+The tool reports an error if it does not receive a response in the requested
+format.
 
 ## Using MCP Server with Juniper Cloud-Native Router (JCNR)
 
