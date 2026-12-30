@@ -23,7 +23,6 @@ import jmcp
 
 EXPECTED_TOOLS = {
     "execute_junos_command",
-    "execute_junos_command_formatted",
     "execute_junos_command_batch",
     "execute_junos_pfe_command",
     "get_junos_config",

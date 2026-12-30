@@ -470,7 +470,9 @@ class Context(BaseModel, Generic[ServerSessionT, LifespanContextT, RequestT]):
         await self.log("error", message, **extra)
 
 
-def _run_junos_cli_command(router_name: str, command: str, timeout: int = 360) -> str:
+def _run_junos_cli_command(
+    router_name: str, command: str, timeout: int = 360, output_format: str = "text"
+) -> str:
     """Internal helper to run a Junos CLI command using the connection pool."""
     log.debug(
         "Executing command %s on router %s with timeout %ss (internal)",
@@ -480,7 +482,20 @@ def _run_junos_cli_command(router_name: str, command: str, timeout: int = 360) -
     )
     try:
         with connection_pool.get_connection(router_name, timeout) as junos_device:
-            op = junos_device.cli(command, warning=False)
+            if output_format not in ("text", "xml", "json"):
+                raise ValueError(f"Unsupported output format: {output_format}")
+            op = junos_device.cli(command, format=output_format, warning=False)
+            if output_format == "xml":
+                if not isinstance(op, etree._Element):
+                    raise ValueError("Device did not return an XML response.")
+                parent = op.getparent()
+                if parent is not None and len(parent) > 1:
+                    op = parent
+                return etree.tostring(op, encoding="unicode", pretty_print=True)
+            if output_format == "json":
+                if not isinstance(op, (dict, list)):
+                    raise ValueError("Device did not return a JSON object or array.")
+                return json.dumps(op, ensure_ascii=False, indent=2)
             return op
     except ValueError as ve:
         return f"Error: {ve}"
@@ -488,29 +503,6 @@ def _run_junos_cli_command(router_name: str, command: str, timeout: int = 360) -
         return f"Connection error to {router_name}: {ce}"
     except Exception as e:
         return f"An error occurred: {e}"
-
-
-def _run_junos_cli_command_formatted(
-    router_name: str, command: str, timeout: int, output_format: str
-) -> str:
-    """Run a CLI command using the requested RPC response format."""
-    with connection_pool.get_connection(router_name, timeout) as junos_device:
-        response = junos_device.rpc.cli(command=command, format=output_format)
-        if output_format == "json":
-            if isinstance(response, etree._Element) and response.tag == "output":
-                try:
-                    response = json.loads(response.text or "")
-                except json.JSONDecodeError as exc:
-                    raise ValueError("Device did not return valid JSON.") from exc
-            if not isinstance(response, (dict, list)):
-                raise ValueError("Device did not return a JSON object or array.")
-            return json.dumps(response, ensure_ascii=False, indent=2)
-        if not isinstance(response, etree._Element):
-            raise ValueError("Device returned no XML response.")
-        parent = response.getparent()
-        if parent is not None and len(parent) > 1:
-            response = parent
-        return etree.tostring(response, encoding="unicode", pretty_print=True)
 
 
 def _run_junos_pfe_command(
@@ -975,6 +967,7 @@ async def handle_execute_junos_command(
     router_name = arguments.get("router_name", "")
     command = arguments.get("command", "")
     timeout = get_timeout_with_fallback(arguments.get("timeout"))
+    output_format = arguments.get("format", "text")
 
     is_blocked, blocked_message = check_command_blocklist(command)
     if is_blocked:
@@ -989,8 +982,15 @@ async def handle_execute_junos_command(
             timeout,
         )
         result = await anyio.to_thread.run_sync(
-            _run_junos_cli_command, router_name, command, timeout
+            _run_junos_cli_command, router_name, command, timeout, output_format
         )
+
+    if output_format != "text" and (
+        is_blocked
+        or router_name not in devices
+        or result.startswith(("Error:", "Connection error", "An error occurred"))
+    ):
+        raise ValueError(result)
 
     end_time = time.time()
     end_timestamp = datetime.now(timezone.utc).isoformat()
@@ -1010,51 +1010,6 @@ async def handle_execute_junos_command(
     )
     log.debug("content block: %s", content_block)
     return [content_block]
-
-
-async def handle_execute_junos_command_formatted(
-    arguments: dict, context: Context
-) -> list[types.ContentBlock]:
-    """Execute a Junos command and return its XML or JSON response."""
-    router_name = arguments.get("router_name", "")
-    command = arguments.get("command", "").strip()
-    output_format = arguments.get("format", "xml")
-    if output_format not in ("xml", "json"):
-        raise ValueError("Format must be 'xml' or 'json'.")
-    if not command:
-        raise ValueError("Command must not be empty.")
-
-    is_blocked, blocked_message = check_command_blocklist(command)
-    if is_blocked:
-        raise ValueError(blocked_message)
-
-    suffix = re.search(r"\s*\|\s*display\s+(xml|json)\s*$", command, flags=re.I)
-    if suffix and suffix.group(1).lower() != output_format:
-        raise ValueError("The display suffix must match the requested format.")
-    base_command = command[: suffix.start()].strip() if suffix else command
-    if not base_command:
-        raise ValueError("Command must not be empty.")
-    if "|" in base_command:
-        raise ValueError(
-            "CLI pipe filters other than '| display xml' or '| display json' "
-            "are not supported."
-        )
-    if base_command != command:
-        is_blocked, blocked_message = check_command_blocklist(base_command)
-        if is_blocked:
-            raise ValueError(blocked_message)
-    if router_name not in devices:
-        raise ValueError(f"Router {router_name} not found in the device mapping.")
-
-    timeout = get_timeout_with_fallback(arguments.get("timeout"))
-    result = await anyio.to_thread.run_sync(
-        _run_junos_cli_command_formatted,
-        router_name,
-        base_command,
-        timeout,
-        output_format,
-    )
-    return [types.TextContent(type="text", text=result)]
 
 
 async def handle_execute_junos_command_batch(
@@ -1091,6 +1046,7 @@ async def handle_execute_junos_command_batch(
     router_names = list(dict.fromkeys(arguments.get("router_names", [])))
     command = arguments.get("command", "")
     timeout = get_timeout_with_fallback(arguments.get("timeout"))
+    output_format = arguments.get("format", "text")
 
     # ============================================================================
     # STEP 1: Input Validation
@@ -1181,6 +1137,7 @@ async def handle_execute_junos_command_batch(
                 router_name,  # Arguments to pass to it
                 command,
                 timeout,
+                output_format,
             )
 
             # Determine if this was a success or error based on result content
@@ -2292,7 +2249,6 @@ def _is_error_content(content_blocks: list[types.ContentBlock]) -> bool:
 # 3. Add the tool definition to list_tools() method
 TOOL_HANDLERS = {
     "execute_junos_command": handle_execute_junos_command,
-    "execute_junos_command_formatted": handle_execute_junos_command_formatted,
     "execute_junos_command_batch": handle_execute_junos_command_batch,
     "get_junos_config": handle_get_junos_config,
     "junos_config_diff": handle_junos_config_diff,
@@ -2361,45 +2317,19 @@ def create_mcp_server() -> Server:
                             "type": "string",
                             "description": "The command to execute on the router",
                         },
+                        "format": {
+                            "type": "string",
+                            "enum": ["text", "xml", "json"],
+                            "default": "text",
+                            "description": (
+                                "Output format. 'text' is the CLI output, 'xml' and "
+                                "'json' return the device's structured response."
+                            ),
+                        },
                         "timeout": {
                             "type": "integer",
                             "description": "Command timeout in seconds",
                             "default": 360,
-                        },
-                    },
-                    "required": ["router_name", "command"],
-                },
-            ),
-            types.Tool(
-                name="execute_junos_command_formatted",
-                description=(
-                    "Execute a Junos command and return its XML or JSON response. "
-                    "Only the matching '| display xml' or '| display json' pipe "
-                    "is supported."
-                ),
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "router_name": {
-                            "type": "string",
-                            "description": "The name of the router",
-                            "minLength": 1,
-                        },
-                        "command": {
-                            "type": "string",
-                            "description": "The Junos command to execute",
-                            "minLength": 1,
-                        },
-                        "format": {
-                            "type": "string",
-                            "enum": ["xml", "json"],
-                            "default": "xml",
-                            "description": "Device response format",
-                        },
-                        "timeout": {
-                            "type": "integer",
-                            "description": "Command timeout in seconds",
-                            "minimum": 1,
                         },
                     },
                     "required": ["router_name", "command"],
@@ -2450,6 +2380,15 @@ def create_mcp_server() -> Server:
                         "command": {
                             "type": "string",
                             "description": "The command to execute on all routers",
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["text", "xml", "json"],
+                            "default": "text",
+                            "description": (
+                                "Output format. 'text' is the CLI output, 'xml' and "
+                                "'json' return the device's structured response."
+                            ),
                         },
                         "timeout": {
                             "type": "integer",
