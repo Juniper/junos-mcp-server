@@ -48,7 +48,7 @@ The server implements 11 MCP tools in `jmcp.py`:
 6. **render_and_apply_j2_template** - Render a Jinja2 template (in `jinja2.sandbox.SandboxedEnvironment`, since `template_content` is caller-controlled) and load/commit it
 7. **gather_device_facts** - Collect device information using PyEZ facts
 8. **get_router_list** - List available routers from the configuration
-9. **load_and_commit_config** - Apply configuration changes (supports set/text/xml formats); always runs a commit check first, with optional `dry_run` and `confirm_timeout_mins` (commit confirmed)
+9. **load_and_commit_config** - Apply configuration changes (supports set/text/xml formats); always runs a commit check first, with optional `dry_run`, `confirm_timeout_mins` (commit confirmed) and `ignore_warnings` (tolerate only the listed Junos load warnings)
 10. **confirm_commit** - Confirm a pending commit confirmed so the device does not roll back
 11. **get_cgnat_status** - Read-only SRX CGNAT health: runs fixed `show security nat source ...`, session, flow, log and MNHA commands plus the `retrieve-source-nat-pool-information` RPC, and returns parsed JSON, KPIs named like the SRX PBA utility MIB (`pba_blocks_<pool>_used_perc`, `session_count_<proto>`) and findings. Parsing lives in `utils/cgnat.py`
 

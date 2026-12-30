@@ -11,6 +11,7 @@ running Junos 24.4R2.21 (user names and comments changed).
 """
 
 import asyncio
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -299,6 +300,62 @@ class LoadAndCommitTests(_DeviceTestCase):
     def test_error_results_are_flagged(self):
         self.cu.commit_check.return_value = False
         self.assertTrue(jmcp._is_error_content(self._call()))
+
+    def test_load_fails_on_warnings_by_default(self):
+        self._run()
+        self.assertNotIn("ignore_warning", self.cu.load.call_args.kwargs)
+
+    def test_ignore_warnings_passed_to_load(self):
+        warning = "block size is recommended"
+        text = self._run(ignore_warnings=[warning], dry_run=True)
+        self.assertIn("Dry run: commit check passed", text)
+        self.assertEqual(
+            self.cu.load.call_args.kwargs["ignore_warning"], [re.escape(warning)]
+        )
+
+    def test_ignore_warnings_single_string_is_accepted(self):
+        self._run(ignore_warnings="statement not found")
+        self.assertEqual(
+            self.cu.load.call_args.kwargs["ignore_warning"],
+            [re.escape("statement not found")],
+        )
+
+    def _tolerates(self, entry, warning):
+        """Whether PyEZ, given what the handler passes it, ignores warning."""
+        self._run(ignore_warnings=[entry], dry_run=True)
+        patterns = self.cu.load.call_args.kwargs["ignore_warning"]
+        # Same matching as jnpr.junos.decorators.ignoreWarnDecorator.
+        return any(re.search(p, warning, re.I) for p in patterns)
+
+    def test_ignore_warnings_match_literally(self):
+        warning = "Block size (64) or more is recommended."
+        for entry, expected in (
+            ("block size (64)", True),
+            ("block size (64", True),  # not a valid regex
+            ("  block size  ", True),  # surrounding spaces are stripped
+            ("block.*recommended", False),
+            ("[a-z]", False),
+            ("block|size", False),
+        ):
+            with self.subTest(entry=entry):
+                self.assertIs(self._tolerates(entry, warning), expected)
+
+    def test_invalid_ignore_warnings_never_touches_device(self):
+        for bad in (
+            True,
+            [],
+            [""],
+            ["  "],
+            ["."],
+            [".*"],
+            [".+"],
+            ["ok", 3],
+            {"a": 1},
+        ):
+            with self.subTest(bad=bad):
+                text = self._run(ignore_warnings=bad)
+                self.assertTrue(text.startswith("Error: ignore_warnings"))
+        self.mock_config_cls.assert_not_called()
 
     def test_refused_while_commit_confirmed_pending(self):
         self.set_commit_information(PENDING_WITH_COMMENT)
