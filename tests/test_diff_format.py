@@ -8,6 +8,7 @@ uncommitted candidate.
 
 import asyncio
 import unittest
+from unittest.mock import patch
 
 import jmcp
 from lxml import etree
@@ -17,6 +18,7 @@ from tests.test_commit_confirmed import (
     _load_args,
     _make_context,
 )
+from tests.test_device_data import COMMITTED_SET_CONFIG, mock_candidate_config
 
 XML_DIFF = """
 <configuration>
@@ -120,6 +122,42 @@ class DiffFormatTests(_DeviceTestCase):
         changes = text.split("Changes:\n", 1)[1]
         self.assertTrue(changes.startswith(DIFF))
         self.assertIn("pending confirmation", changes)
+
+    def test_xml_diff_is_read_between_the_blocklist_and_commit_checks(self):
+        order = []
+
+        def _step(name, result):
+            return lambda *a, **k: order.append(name) or result
+
+        self.cu.diff.side_effect = _step("text diff", DIFF)
+        self.device.rpc.get_configuration.side_effect = _step(
+            "xml diff", etree.XML(XML_DIFF.strip())
+        )
+        self.cu.commit_check.side_effect = _step("commit check", True)
+        with patch(
+            "jmcp.check_candidate_blocklist",
+            side_effect=_step("blocklist check", (False, None)),
+        ):
+            self._run(dry_run=True, diff_format="xml")
+        self.assertEqual(
+            order, ["text diff", "blocklist check", "xml diff", "commit check"]
+        )
+
+    def test_blocked_candidate_is_refused_without_reading_the_xml_diff(self):
+        mock_candidate_config(
+            self.device,
+            candidate=COMMITTED_SET_CONFIG.replace("$6$committed", "$6$fake$hash"),
+        )
+        # Would replace the blocklist message if it were read first.
+        self.device.rpc.get_configuration.side_effect = RuntimeError("rpc failed")
+        text = self._run(diff_format="xml")
+        self.assertIn("resulting candidate change", text)
+        self.assertIn("Nothing was committed", text)
+        self.assertNotIn("could not read the XML diff", text)
+        self.device.rpc.get_configuration.assert_not_called()
+        self.cu.commit_check.assert_not_called()
+        self.cu.commit.assert_not_called()
+        self.cu.rollback.assert_called_once()
 
     def test_no_changes_does_not_ask_for_the_xml_diff(self):
         self.cu.diff.return_value = None
