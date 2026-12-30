@@ -473,7 +473,9 @@ class Context(BaseModel, Generic[ServerSessionT, LifespanContextT, RequestT]):
         await self.log("error", message, **extra)
 
 
-def _run_junos_cli_command(router_name: str, command: str, timeout: int = 360) -> str:
+def _run_junos_cli_command(
+    router_name: str, command: str, timeout: int = 360, output_format: str = "text"
+) -> str:
     """Internal helper to run a Junos CLI command using the connection pool."""
     log.debug(
         "Executing command %s on router %s with timeout %ss (internal)",
@@ -483,7 +485,20 @@ def _run_junos_cli_command(router_name: str, command: str, timeout: int = 360) -
     )
     try:
         with connection_pool.get_connection(router_name, timeout) as junos_device:
-            op = junos_device.cli(command, warning=False)
+            if output_format not in ("text", "xml", "json"):
+                raise ValueError(f"Unsupported output format: {output_format}")
+            op = junos_device.cli(command, format=output_format, warning=False)
+            if output_format == "xml":
+                if not isinstance(op, etree._Element):
+                    raise ValueError("Device did not return an XML response.")
+                parent = op.getparent()
+                if parent is not None and len(parent) > 1:
+                    op = parent
+                return etree.tostring(op, encoding="unicode", pretty_print=True)
+            if output_format == "json":
+                if not isinstance(op, (dict, list)):
+                    raise ValueError("Device did not return a JSON object or array.")
+                return json.dumps(op, ensure_ascii=False, indent=2)
             return op
     except ValueError as ve:
         return f"Error: {ve}"
@@ -955,6 +970,7 @@ async def handle_execute_junos_command(
     router_name = arguments.get("router_name", "")
     command = arguments.get("command", "")
     timeout = get_timeout_with_fallback(arguments.get("timeout"))
+    output_format = arguments.get("format", "text")
 
     is_blocked, blocked_message = check_command_blocklist(command)
     if is_blocked:
@@ -969,8 +985,15 @@ async def handle_execute_junos_command(
             timeout,
         )
         result = await anyio.to_thread.run_sync(
-            _run_junos_cli_command, router_name, command, timeout
+            _run_junos_cli_command, router_name, command, timeout, output_format
         )
+
+    if output_format != "text" and (
+        is_blocked
+        or router_name not in devices
+        or result.startswith(("Error:", "Connection error", "An error occurred"))
+    ):
+        raise ValueError(result)
 
     end_time = time.time()
     end_timestamp = datetime.now(timezone.utc).isoformat()
@@ -1026,6 +1049,7 @@ async def handle_execute_junos_command_batch(
     router_names = list(dict.fromkeys(arguments.get("router_names", [])))
     command = arguments.get("command", "")
     timeout = get_timeout_with_fallback(arguments.get("timeout"))
+    output_format = arguments.get("format", "text")
 
     # ============================================================================
     # STEP 1: Input Validation
@@ -1116,6 +1140,7 @@ async def handle_execute_junos_command_batch(
                 router_name,  # Arguments to pass to it
                 command,
                 timeout,
+                output_format,
             )
 
             # Determine if this was a success or error based on result content
@@ -2397,6 +2422,15 @@ def create_mcp_server() -> Server:
                             "type": "string",
                             "description": "The command to execute on the router",
                         },
+                        "format": {
+                            "type": "string",
+                            "enum": ["text", "xml", "json"],
+                            "default": "text",
+                            "description": (
+                                "Output format. 'text' is the CLI output, 'xml' and "
+                                "'json' return the device's structured response."
+                            ),
+                        },
                         "timeout": {
                             "type": "integer",
                             "description": "Command timeout in seconds",
@@ -2451,6 +2485,15 @@ def create_mcp_server() -> Server:
                         "command": {
                             "type": "string",
                             "description": "The command to execute on all routers",
+                        },
+                        "format": {
+                            "type": "string",
+                            "enum": ["text", "xml", "json"],
+                            "default": "text",
+                            "description": (
+                                "Output format. 'text' is the CLI output, 'xml' and "
+                                "'json' return the device's structured response."
+                            ),
                         },
                         "timeout": {
                             "type": "integer",

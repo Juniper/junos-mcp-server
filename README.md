@@ -630,7 +630,8 @@ This protects common high-risk configuration areas (for example, root authentica
 
 ## GuardRails for Executing Operational Commands
 
-The `execute_junos_command` and `execute_junos_command_batch` tools now include command guardrails using `block.cmd`.
+The `execute_junos_command` and `execute_junos_command_batch` tools use
+command guardrails from `block.cmd`.
 
 ### How it works
 
@@ -653,6 +654,31 @@ request system zeroize
 
 This blocks disruptive commands (reboot/power/zeroize class actions) while still allowing read-only operational show commands.
 
+### Command output formats
+
+Use the optional `format` argument on `execute_junos_command` or
+`execute_junos_command_batch` to request `text` (default), `xml`, or `json`:
+
+```python
+result = await session.call_tool(
+    "execute_junos_command",
+    arguments={
+        "router_name": "router1",
+        "command": "show system information",
+        "format": "json",
+        "timeout": 360,
+    },
+)
+if result.isError:
+    raise RuntimeError(result.content[0].text)
+print(result.content[0].text)
+```
+
+For structured output, select `format` rather than adding a display pipe to the
+command. Structured output availability depends on the device and command.
+An unexpected structured response is reported as a tool error, or marked
+failed in batch results. Batch results remain a JSON envelope; each router's
+`output` is a string in the requested format.
 ## SRX CGNAT Status Tool
 
 `get_cgnat_status` is a read-only health check for SRX/vSRX source NAT used as
