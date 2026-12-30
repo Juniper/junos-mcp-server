@@ -58,6 +58,10 @@ class RenderJ2PoolTests(unittest.TestCase):
         # connection_pool is a module-level singleton; drop any connection a
         # previous test cached so each test gets its own freshly-mocked device.
         jmcp.connection_pool.close_all(shutdown=False)
+        # The bare mock devices have no commit history to parse.
+        pending = patch("jmcp._commit_confirmed_pending", return_value=False)
+        pending.start()
+        self.addCleanup(pending.stop)
 
     def tearDown(self):
         jmcp.devices = self._orig_devices

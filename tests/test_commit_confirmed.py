@@ -7,7 +7,9 @@ the confirm_commit tool, and the pending-commit guard that keeps a commit
 check from silently confirming a pending `commit confirmed`.
 
 The <get-commit-information> fixtures mirror replies captured from a vSRX
-running Junos 24.4R2.21 (user names and comments changed).
+running Junos 24.4R2.21 (user names and comments changed). The LEGACY_ ones
+mirror replies from a vSRX running Junos 20.4R3.8, which has no
+<commit-confirmed> element.
 """
 
 import asyncio
@@ -102,6 +104,43 @@ ROLLED_BACK = """
 
 NOT_PENDING = ROLLED_BACK
 
+# Junos 20.4R3.8, a commit confirmed inside its window: no marker, only the
+# comment.
+LEGACY_PENDING = """
+<commit-information>
+  <commit-history>
+    <sequence-number>0</sequence-number>
+    <user>netops</user>
+    <client>netconf</client>
+    <date-time seconds="1797264715">2026-12-14 16:11:55 UTC</date-time>
+    <comment>commit confirmed, rollback in 5mins</comment>
+    <log>change under test</log>
+  </commit-history>
+</commit-information>
+"""
+
+# Junos 20.4R3.8 after a confirmation by a plain commit: a new entry 0, and the
+# comment is on entry 1.
+LEGACY_CONFIRMED = """
+<commit-information>
+  <commit-history>
+    <sequence-number>0</sequence-number>
+    <user>netops</user>
+    <client>netconf</client>
+    <date-time seconds="1797264721">2026-12-14 16:12:01 UTC</date-time>
+    <log>confirmed</log>
+  </commit-history>
+  <commit-history>
+    <sequence-number>1</sequence-number>
+    <user>netops</user>
+    <client>netconf</client>
+    <date-time seconds="1797264715">2026-12-14 16:11:55 UTC</date-time>
+    <comment>commit confirmed, rollback in 5mins</comment>
+    <log>change under test</log>
+  </commit-history>
+</commit-information>
+"""
+
 
 def _xml(text):
     return etree.XML(text.strip())
@@ -140,6 +179,7 @@ class _DeviceTestCase(unittest.TestCase):
         mock_candidate_config(self.device)
         self.set_commit_information(NOT_PENDING)
         mock_device_cls.return_value = self.device
+        self.device.facts = {"version": "24.4R2.21"}
 
         # Config(...) is used directly (load_and_commit_config, confirm_commit)
         # and as a context manager (render_and_apply_j2_template); both yield cu.
@@ -178,6 +218,7 @@ class ParseConfirmTimeoutTests(unittest.TestCase):
 class CommitConfirmedPendingTests(unittest.TestCase):
     def _pending(self, xml_text):
         dev = MagicMock()
+        dev.facts = {"version": "24.4R2.21"}
         dev.rpc.get_commit_information.return_value = _xml(xml_text)
         return jmcp._commit_confirmed_pending(dev)
 
@@ -195,6 +236,81 @@ class CommitConfirmedPendingTests(unittest.TestCase):
 
     def test_empty_history_is_not_pending(self):
         self.assertFalse(self._pending("<commit-information/>"))
+
+    def test_known_marker_release_needs_no_clock(self):
+        # A confirmed commit there is not pending even inside its window.
+        for version in ("24.4R2.21", "25.2R1.9"):
+            with self.subTest(version=version):
+                dev = _legacy_device(CONFIRMED, 1791229206 + 10, version)
+                self.assertFalse(jmcp._commit_confirmed_pending(dev))
+                dev.rpc.get_system_uptime_information.assert_not_called()
+
+
+def _uptime(now, attribute="seconds"):
+    return _xml(f"""
+<system-uptime-information xmlns:junos="http://xml.juniper.net/junos/20.4R3/junos">
+  <current-time><date-time {attribute}="{now}">now</date-time></current-time>
+  <system-booted-time><date-time {attribute}="1">boot</date-time></system-booted-time>
+</system-uptime-information>
+""")
+
+
+def _legacy_device(xml_text, now, version="20.4R3.8"):
+    dev = MagicMock()
+    dev.facts = {"version": version}
+    dev.rpc.get_commit_information.return_value = _xml(xml_text)
+    dev.rpc.get_system_uptime_information.return_value = _uptime(now)
+    return dev
+
+
+class LegacyPendingDetectionTests(unittest.TestCase):
+    """Releases without <commit-confirmed>: comment plus time window."""
+
+    COMMITTED = 1797264715  # entry 0 of LEGACY_PENDING, a 5-minute window
+
+    def _pending(self, xml_text, elapsed, **kwargs):
+        dev = _legacy_device(xml_text, self.COMMITTED + elapsed, **kwargs)
+        return jmcp._commit_confirmed_pending(dev)
+
+    def test_pending_inside_window(self):
+        for elapsed in (0, 10, 299):
+            with self.subTest(elapsed=elapsed):
+                self.assertTrue(self._pending(LEGACY_PENDING, elapsed))
+
+    def test_pending_while_rollback_may_still_be_running(self):
+        self.assertTrue(self._pending(LEGACY_PENDING, 334))
+
+    def test_confirmed_by_commit_check_clears_after_window(self):
+        # No new history entry, so only the time tells.
+        elapsed = 300 + jmcp.ROLLBACK_GRACE_SECS
+        self.assertTrue(self._pending(LEGACY_PENDING, elapsed - 1))
+        self.assertFalse(self._pending(LEGACY_PENDING, elapsed))
+
+    def test_unknown_or_unverified_version_uses_window(self):
+        for version in (None, "", "23.4R1.10", "24.2R1.17"):
+            with self.subTest(version=version):
+                self.assertTrue(self._pending(LEGACY_PENDING, 10, version=version))
+
+    def test_confirmed_by_commit_is_not_pending(self):
+        self.assertFalse(self._pending(LEGACY_CONFIRMED, 10))
+
+    def test_rolled_back_is_not_pending(self):
+        self.assertFalse(self._pending(ROLLED_BACK, 10))
+
+    def test_marker_still_counts(self):
+        self.assertTrue(self._pending(PENDING_NO_COMMENT, 10**6))
+
+    def test_namespaced_seconds_attribute(self):
+        dev = _legacy_device(LEGACY_PENDING, 0)
+        dev.rpc.get_system_uptime_information.return_value = _uptime(
+            self.COMMITTED + 1000, "junos:seconds"
+        )
+        self.assertFalse(jmcp._commit_confirmed_pending(dev))
+
+    def test_unreadable_time_is_pending(self):
+        dev = _legacy_device(LEGACY_PENDING, 0)
+        dev.rpc.get_system_uptime_information.return_value = _xml("<x/>")
+        self.assertTrue(jmcp._commit_confirmed_pending(dev))
 
 
 class LoadAndCommitTests(_DeviceTestCase):

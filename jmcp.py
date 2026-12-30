@@ -1410,21 +1410,70 @@ def _confirmed_commit_note(router_name: str, confirm_timeout: int | None) -> str
     )
 
 
+# Oldest release verified to mark a pending commit with <commit-confirmed>.
+# Not necessarily the first one: older releases get the time-window check in
+# _commit_confirmed_pending, which is safe whether or not they have the marker.
+PENDING_MARKER_VERSION = (24, 4)
+CONFIRMED_COMMENT_RE = re.compile(r"commit confirmed, rollback in (\d+)\s*min")
+# The automatic rollback is itself a commit: its history entry appears some time
+# after the timer ends (up to 54 s on a small vSRX 20.4R3.8, longer where commits
+# are slow), so the commit counts as pending until this much later.
+ROLLBACK_GRACE_SECS = 300
+
+
+def _has_pending_marker(version: str | None) -> bool:
+    """Whether this Junos version is known to emit <commit-confirmed>."""
+    match = re.match(r"(\d+)\.(\d+)", version or "")
+    return match is not None and (
+        (int(match[1]), int(match[2])) >= PENDING_MARKER_VERSION
+    )
+
+
+def _epoch_seconds(date_time) -> int | None:
+    """The `seconds` attribute of a Junos <date-time>, namespaced or not."""
+    if date_time is None:
+        return None
+    for name, value in date_time.attrib.items():
+        if name.rpartition("}")[2] == "seconds" and value.strip().isdecimal():
+            return int(value)
+    return None
+
+
 def _commit_confirmed_pending(dev: Device) -> bool:
     """Return True when the device's latest commit is an unconfirmed `commit confirmed`.
 
     Junos marks it with <commit-confirmed>rollback pending</commit-confirmed>
     on commit-history entry 0, whether or not a commit comment was given (the
-    comment goes in <log>). The <comment>commit confirmed, rollback in N
-    mins</comment> text stays on the entry after it is confirmed, so it cannot
-    be used. Verified on vSRX 24.4R2.21.
+    comment goes in <log>). Verified on vSRX 24.4R2.21.
+
+    Older releases do not emit <commit-confirmed> (seen on vSRX 20.4R3.8). All
+    they show is <comment>commit confirmed, rollback in N mins</comment>,
+    which also stays on entry 0 when a commit check confirmed the commit, as
+    that adds no history entry. So there the comment counts as pending only
+    until N minutes (plus a grace period) after the commit, by the device's
+    own clock. Once that has passed without a rollback entry, the commit was
+    confirmed. Inside the window the two cases look the same, and the answer
+    is the safe one: pending. The same goes for a time that cannot be read.
     """
     reply = dev.rpc.get_commit_information()
     latest = reply.find("commit-history")
     if latest is None:
         return False
     marker = latest.findtext("commit-confirmed") or ""
-    return marker.strip() == "rollback pending"
+    if marker.strip() == "rollback pending":
+        return True
+
+    match = CONFIRMED_COMMENT_RE.match((latest.findtext("comment") or "").strip())
+    if match is None or _has_pending_marker(dev.facts["version"]):
+        return False
+
+    committed = _epoch_seconds(latest.find("date-time"))
+    uptime = dev.rpc.get_system_uptime_information()
+    now = _epoch_seconds(uptime.find(".//current-time/date-time"))
+    if committed is None or now is None:
+        log.warning("Cannot read commit or device time; assuming a pending commit")
+        return True
+    return now < committed + int(match[1]) * 60 + ROLLBACK_GRACE_SECS
 
 
 def _pending_commit_refusal(router_name: str) -> str:
