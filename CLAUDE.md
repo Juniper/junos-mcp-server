@@ -52,6 +52,8 @@ The server implements 11 MCP tools in `jmcp.py`:
 10. **confirm_commit** - Confirm a pending commit confirmed so the device does not roll back
 11. **get_cgnat_status** - Read-only SRX CGNAT health: runs fixed `show security nat source ...`, session, flow, log and MNHA commands plus the `retrieve-source-nat-pool-information` RPC, and returns parsed JSON, KPIs named like the SRX PBA utility MIB (`pba_blocks_<pool>_used_perc`, `session_count_<proto>`) and findings. Parsing lives in `utils/cgnat.py`
 
+`--read-only` drops the tools in `WRITE_TOOLS` (`load_and_commit_config`, `render_and_apply_j2_template`, `confirm_commit`, `execute_junos_pfe_command`) from `list_tools()` and refuses calls to them in the dispatcher. Add any new state-changing tool to `WRITE_TOOLS`. In read-only mode the dispatcher also checks the `command` of `execute_junos_command`/`_batch` (`READ_ONLY_COMMAND_TOOLS`) against `allow.cmd` via `check_command_allowlist` (full keywords, only the `display`/`compare` pipe stages the device applies over NETCONF, fails closed).
+
 Device inventory is defined solely by the JSON mapping file loaded and validated at startup. The former `add_device` and `reload_devices` runtime device-management tools were removed for security reasons (see `.commit-logs.txt`): they let any MCP client register attacker-controlled hosts, probe arbitrary IP:port pairs, and swap the device map from arbitrary server file paths.
 
 ### Key Implementation Details

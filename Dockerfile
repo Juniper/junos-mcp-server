@@ -42,6 +42,7 @@ COPY jmcp_token_manager.py .
 COPY utils/ ./utils/
 COPY block.cmd .
 COPY block.cfg .
+COPY allow.cmd .
 
 # Copy test files
 COPY tests/ ./tests/
