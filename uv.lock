@@ -357,7 +357,6 @@ wheels = [
 
 [[package]]
 name = "junos-mcp-server"
-version = "1.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "jinja2" },

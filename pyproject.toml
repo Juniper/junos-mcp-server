@@ -1,6 +1,6 @@
 [project]
 name = "junos-mcp-server"
-version = "1.2.0"
+dynamic = ["version"]
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,6 +29,9 @@ target-version = ["py310"]
 
 [tool.setuptools]
 py-modules = ["jmcp", "jmcp_token_manager"]
+
+[tool.setuptools.dynamic]
+version = { attr = "jmcp.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["utils*"]

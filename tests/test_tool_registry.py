@@ -73,6 +73,10 @@ class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(content), 1)
         self.assertIn("Unknown tool: add_device", content[0].text)
 
+    def test_server_reports_the_package_version(self):
+        options = jmcp.create_mcp_server().create_initialization_options()
+        self.assertEqual(options.server_version, jmcp.__version__)
+
 
 if __name__ == "__main__":
     unittest.main()
