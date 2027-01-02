@@ -473,6 +473,46 @@ class Context(BaseModel, Generic[ServerSessionT, LifespanContextT, RequestT]):
         await self.log("error", message, **extra)
 
 
+class ToolError(Exception):
+    """A tool call failed. The message is the text the client receives.
+
+    Raise it where the failure happens. The MCP SDK answers the call with
+    isError=true, so nobody has to tell from the text whether a call failed.
+    """
+
+
+# An <rpc-error> as Junos writes it in the reply to a command with format="text".
+TEXT_RPC_ERROR_RE = re.compile(r"\s*(?:protocol: \S+\s+)?error: ")
+
+
+def _cli(device: Device, command: str, output_format: str):
+    """Device.cli(), but an error that Junos returns as text raises ToolError.
+
+    With format="text", some failures come as text directly in <rpc-reply>
+    instead of an <rpc-error>. Output is in an element such as <output>, with a
+    few exceptions (`show system rollback 1`). Device.cli() returns a string for
+    all of them, so the reply has to be checked before that conversion.
+    """
+    reply = device.rpc.cli(command=command, format=output_format)
+    if reply is True:  # an empty <rpc-reply>
+        return ""
+    if not isinstance(reply, etree._Element):
+        return reply
+    if reply.tag == "rpc-reply":
+        if TEXT_RPC_ERROR_RE.match(reply.text):
+            raise ToolError(reply.text.strip())
+        return reply.text
+    if reply.tag == "output":
+        # The parent, because there is one <output> per routing engine.
+        parent = reply.getparent()
+        return "".join((reply if parent is None else parent).itertext())
+    if reply.tag == "configuration-information":
+        return reply.findtext("configuration-output")
+    if reply.tag == "rpc":  # | display xml rpc
+        return reply[0]
+    return reply
+
+
 def _run_junos_cli_command(
     router_name: str, command: str, timeout: int = 360, output_format: str = "text"
 ) -> str:
@@ -487,7 +527,7 @@ def _run_junos_cli_command(
         with connection_pool.get_connection(router_name, timeout) as junos_device:
             if output_format not in ("text", "xml", "json"):
                 raise ValueError(f"Unsupported output format: {output_format}")
-            op = junos_device.cli(command, format=output_format, warning=False)
+            op = _cli(junos_device, command, output_format)
             if output_format == "xml":
                 if not isinstance(op, etree._Element):
                     raise ValueError("Device did not return an XML response.")
@@ -500,12 +540,14 @@ def _run_junos_cli_command(
                     raise ValueError("Device did not return a JSON object or array.")
                 return json.dumps(op, ensure_ascii=False, indent=2)
             return op
+    except ToolError:
+        raise
     except ValueError as ve:
-        return f"Error: {ve}"
+        raise ToolError(f"Error: {ve}") from ve
     except ConnectError as ce:
-        return f"Connection error to {router_name}: {ce}"
+        raise ToolError(f"Connection error to {router_name}: {ce}") from ce
     except Exception as e:
-        return f"An error occurred: {e}"
+        raise ToolError(f"An error occurred: {e}") from e
 
 
 def _run_junos_pfe_command(
@@ -514,8 +556,7 @@ def _run_junos_pfe_command(
     """
     Internal helper to connect and run a Junos PFE command.
     Returns:
-        dict: {target: result_text} on success
-        str: error message on failure
+        dict: {target: result_text}
     """
     log.debug(
         "Executing command %s on router %s with timeout %ss (internal)",
@@ -529,11 +570,11 @@ def _run_junos_pfe_command(
             result_text = op.text if hasattr(op, "text") else str(op)
             return {target: result_text}
     except ValueError as ve:
-        return f"Error: {ve}"
+        raise ToolError(f"Error: {ve}") from ve
     except ConnectError as ce:
-        return f"Connection error to {router_name}: {ce}"
+        raise ToolError(f"Connection error to {router_name}: {ce}") from ce
     except Exception as e:
-        return f"An error occurred: {e}"
+        raise ToolError(f"An error occurred: {e}") from e
 
 
 def get_timeout_with_fallback(arguments_timeout: int = None) -> int:
@@ -974,9 +1015,9 @@ async def handle_execute_junos_command(
 
     is_blocked, blocked_message = check_command_blocklist(command)
     if is_blocked:
-        result = blocked_message
+        raise ToolError(blocked_message)
     elif router_name not in devices:
-        result = f"Router {router_name} not found in the device mapping."
+        raise ToolError(f"Router {router_name} not found in the device mapping.")
     else:
         log.debug(
             "Executing command %s on router %s with timeout %ss",
@@ -987,13 +1028,6 @@ async def handle_execute_junos_command(
         result = await anyio.to_thread.run_sync(
             _run_junos_cli_command, router_name, command, timeout, output_format
         )
-
-    if output_format != "text" and (
-        is_blocked
-        or router_name not in devices
-        or result.startswith(("Error:", "Connection error", "An error occurred"))
-    ):
-        raise ValueError(result)
 
     end_time = time.time()
     end_timestamp = datetime.now(timezone.utc).isoformat()
@@ -1058,32 +1092,22 @@ async def handle_execute_junos_command_batch(
     # if we know it will fail
 
     if not router_names:
-        return [
-            types.TextContent(
-                type="text",
-                text="Error: router_names list is required and cannot be empty",
-            )
-        ]
+        raise ToolError("Error: router_names list is required and cannot be empty")
 
     if not command:
-        return [types.TextContent(type="text", text="Error: command is required")]
+        raise ToolError("Error: command is required")
 
     is_blocked, blocked_message = check_command_blocklist(command)
     if is_blocked:
-        return [types.TextContent(type="text", text=blocked_message)]
+        raise ToolError(blocked_message)
 
     # Validate all routers exist before executing - prevents partial failures
     invalid_routers = [r for r in router_names if r not in devices]
     if invalid_routers:
-        return [
-            types.TextContent(
-                type="text",
-                text=(
-                    "Error: The following routers not found in device mapping: "
-                    f"{', '.join(invalid_routers)}"
-                ),
-            )
-        ]
+        raise ToolError(
+            "Error: The following routers not found in device mapping: "
+            f"{', '.join(invalid_routers)}"
+        )
 
     log.info(
         "Executing batch command on %s routers in parallel: %s",
@@ -1142,16 +1166,11 @@ async def handle_execute_junos_command_batch(
                 timeout,
                 output_format,
             )
+            status = "success"
 
-            # Determine if this was a success or error based on result content
-            # (the _run_junos_cli_command returns error messages as strings)
-            is_error = (
-                result.startswith("Connection error")
-                or result.startswith("An error occurred")
-                or result.startswith("Error:")
-            )
-            status = "failed" if is_error else "success"
-
+        except ToolError as e:
+            result = str(e)
+            status = "failed"
         except Exception as e:
             # Catch any unexpected exceptions (shouldn't happen normally)
             result = f"Exception during execution: {str(e)}"
@@ -1242,6 +1261,9 @@ async def handle_execute_junos_command_batch(
     # The LLM can easily parse this and identify which output came from which router
     formatted_output = json.dumps(response_data, indent=2)
 
+    if failed_count:
+        raise ToolError(formatted_output)
+
     log.info(
         "Batch command execution completed: %s successful, %s failed, %ss total",
         successful_count,
@@ -1278,7 +1300,7 @@ async def handle_get_junos_config(
     router_name = arguments.get("router_name", "")
 
     if router_name not in devices:
-        result = f"Router {router_name} not found in the device mapping."
+        raise ToolError(f"Router {router_name} not found in the device mapping.")
     else:
         log.debug("Getting configuration from router %s", router_name)
         result = await anyio.to_thread.run_sync(
@@ -1303,7 +1325,7 @@ async def handle_junos_config_diff(
     version = arguments.get("version", 1)
 
     if router_name not in devices:
-        result = f"Router {router_name} not found in the device mapping."
+        raise ToolError(f"Router {router_name} not found in the device mapping.")
     else:
         log.debug(
             "Getting configuration diff from router %s for version %s",
@@ -1729,8 +1751,8 @@ async def handle_render_and_apply_j2_template(
     config_format_override = arguments.get("config_format", None)
     timeout = get_timeout_with_fallback(arguments.get("timeout"))
 
-    def _error(message: str) -> list[types.ContentBlock]:
-        return [types.TextContent(type="text", text=message)]
+    def _error(message: str):
+        raise ToolError(message)
 
     try:
         confirm_timeout = _parse_confirm_timeout(arguments.get("confirm_timeout_mins"))
@@ -1910,6 +1932,8 @@ async def handle_render_and_apply_j2_template(
         "```\n" + rendered_config + "\n```\n\n"
         "**Results:**\n" + summary + "\n"
     )
+    if any(level == "error" for _, msgs in outcomes for level, _ in msgs):
+        raise ToolError(final_text)
 
     return [
         types.TextContent(
@@ -1934,7 +1958,7 @@ async def handle_gather_device_facts(
     timeout = get_timeout_with_fallback(arguments.get("timeout"))
 
     if router_name not in devices:
-        result = f"Router {router_name} not found in the device mapping."
+        raise ToolError(f"Router {router_name} not found in the device mapping.")
     else:
         log.debug("Getting facts from router %s with timeout %ss", router_name, timeout)
 
@@ -1956,11 +1980,11 @@ async def handle_gather_device_facts(
         try:
             result = await anyio.to_thread.run_sync(_gather_facts_sync)
         except ValueError as ve:
-            result = f"Error: {ve}"
+            raise ToolError(f"Error: {ve}") from ve
         except ConnectError as ce:
-            result = f"Connection error to {router_name}: {ce}"
+            raise ToolError(f"Connection error to {router_name}: {ce}") from ce
         except Exception as e:
-            result = f"An error occurred: {e}"
+            raise ToolError(f"An error occurred: {e}") from e
 
     content_block = types.TextContent(
         type="text", text=result, annotations={"router_name": router_name}
@@ -2021,14 +2045,14 @@ async def handle_execute_pfe_command(
 
     is_blocked, blocked_message = check_command_blocklist(command)
     if is_blocked:
-        result_text = blocked_message
+        raise ToolError(blocked_message)
     elif not isinstance(devices, dict):
-        result_text = (
+        raise ToolError(
             "Error: Devices mapping is not a dictionary. "
             "Check devices.json format and loading logic."
         )
     elif router_name not in devices:
-        result_text = f"Router {router_name} not found in the device mapping."
+        raise ToolError(f"Router {router_name} not found in the device mapping.")
     else:
         log.debug(
             "Executing command %s on router %s with timeout %ss",
@@ -2039,19 +2063,7 @@ async def handle_execute_pfe_command(
         result = await anyio.to_thread.run_sync(
             _run_junos_pfe_command, router_name, target, command, timeout
         )
-        if isinstance(result, dict):
-            # Normal case: RPC succeeded, result is a dict keyed by target
-            result_text = result.get(target, str(result))
-        elif isinstance(result, str):
-            # Error case: result is a string error message
-            result_text = result
-        else:
-            # Unexpected type: convert to string and log warning
-            log.warning(
-                "Unexpected result type from _run_junos_pfe_command: %s",
-                type(result),
-            )
-            result_text = str(result)
+        result_text = result[target]
 
     end_time = time.time()
     end_timestamp = datetime.now(timezone.utc).isoformat()
@@ -2100,11 +2112,11 @@ async def handle_load_and_commit_config(
 
     is_blocked, blocked_message = check_config_blocklist(config_text)
     if arg_error:
-        result = arg_error
+        raise ToolError(arg_error)
     elif is_blocked:
-        result = blocked_message
+        raise ToolError(blocked_message)
     elif router_name not in devices:
-        result = f"Router {router_name} not found in the device mapping."
+        raise ToolError(f"Router {router_name} not found in the device mapping.")
     else:
         log.debug(
             "Loading and committing config on router %s with format %s",
@@ -2118,7 +2130,7 @@ async def handle_load_and_commit_config(
                 try:
                     config_util.lock()
                 except Exception as e:
-                    return f"Failed to lock configuration: {e}"
+                    raise ToolError(f"Failed to lock configuration: {e}") from e
 
                 try:
                     # Checked under the lock and before loading: the commit
@@ -2126,7 +2138,9 @@ async def handle_load_and_commit_config(
                     # commit.
                     if _commit_confirmed_pending(junos_device):
                         config_util.unlock()
-                        return f"Error: {_pending_commit_refusal(router_name)}"
+                        raise ToolError(
+                            f"Error: {_pending_commit_refusal(router_name)}"
+                        )
 
                     fmt = config_format.lower()
                     if fmt in ("set", "text", "xml"):
@@ -2136,7 +2150,7 @@ async def handle_load_and_commit_config(
                         config_util.load(config_text, **load_kwargs)
                     else:
                         config_util.unlock()
-                        return (
+                        raise ToolError(
                             f"Error: Unsupported config format "
                             f"'{config_format}'. Use 'set', 'text', or 'xml'"
                         )
@@ -2154,7 +2168,7 @@ async def handle_load_and_commit_config(
                     if is_blocked:
                         config_util.rollback()
                         config_util.unlock()
-                        return (
+                        raise ToolError(
                             f"{blocked_message}. Nothing was committed and the "
                             "candidate was rolled back."
                         )
@@ -2185,7 +2199,7 @@ async def handle_load_and_commit_config(
                         config_util.rollback()
                         config_util.unlock()
                         check_error = check_result or "configuration has errors"
-                        return (
+                        raise ToolError(
                             f"Failed commit check on {router_name}: "
                             f"{check_error}. Nothing was committed and the "
                             "candidate was rolled back."
@@ -2216,6 +2230,8 @@ async def handle_load_and_commit_config(
                         # "Changes:" parses as one document.
                         return f"{done}{note}\n\nChanges:\n{diff}"
                     return f"{done} Changes:\n{diff}{note}"
+                except ToolError:
+                    raise  # refused above, after releasing the lock
                 except Exception as e:
                     try:
                         config_util.rollback()
@@ -2244,16 +2260,18 @@ async def handle_load_and_commit_config(
                             pass
                         if confirm_timeout and not dry_run:
                             message += _confirm_timeout_warning(router_name)
-                    return message
+                    raise ToolError(message) from e
 
         try:
             result = await anyio.to_thread.run_sync(_load_and_commit_sync)
+        except ToolError:
+            raise
         except ValueError as ve:
-            result = f"Error: {ve}"
+            raise ToolError(f"Error: {ve}") from ve
         except ConnectError as ce:
-            result = f"Connection error to {router_name}: {ce}"
+            raise ToolError(f"Connection error to {router_name}: {ce}") from ce
         except Exception as e:
-            result = f"An error occurred: {e}"
+            raise ToolError(f"An error occurred: {e}") from e
 
     content_block = types.TextContent(
         type="text",
@@ -2289,7 +2307,7 @@ async def handle_confirm_commit(
     timeout = get_timeout_with_fallback(arguments.get("timeout"))
 
     if router_name not in devices:
-        result = f"Router {router_name} not found in the device mapping."
+        raise ToolError(f"Router {router_name} not found in the device mapping.")
     else:
 
         def _confirm_sync() -> str:
@@ -2298,12 +2316,12 @@ async def handle_confirm_commit(
                 try:
                     config_util.lock()
                 except Exception as e:
-                    return f"Failed to lock configuration: {e}"
+                    raise ToolError(f"Failed to lock configuration: {e}") from e
 
                 try:
                     if not _commit_confirmed_pending(junos_device):
                         config_util.unlock()
-                        return (
+                        raise ToolError(
                             f"Error: No pending commit confirmed on "
                             f"{router_name}; nothing to confirm. If one was "
                             "made, it may already have rolled back "
@@ -2312,7 +2330,7 @@ async def handle_confirm_commit(
                     uncommitted = config_util.diff()
                     if uncommitted:
                         config_util.unlock()
-                        return (
+                        raise ToolError(
                             f"Failed to confirm commit on {router_name}: the "
                             "candidate configuration has uncommitted changes. "
                             "Nothing was committed; review them first:\n"
@@ -2324,6 +2342,8 @@ async def handle_confirm_commit(
                         f"Pending commit on {router_name} confirmed; automatic "
                         "rollback cancelled."
                     )
+                except ToolError:
+                    raise  # refused above, after releasing the lock
                 except Exception as e:
                     try:
                         config_util.unlock()
@@ -2341,22 +2361,26 @@ async def handle_confirm_commit(
                             junos_device.close()
                         except Exception:
                             pass
-                        return (
+                        raise ToolError(
                             f"Failed to confirm commit on {router_name}: {e}. "
                             "The confirm may or may not have reached the "
                             "device: check `show system commit` (a pending "
                             "entry shows `rollback pending`) before retrying."
                         )
-                    return f"Failed to confirm commit on {router_name}: {e}"
+                    raise ToolError(
+                        f"Failed to confirm commit on {router_name}: {e}"
+                    ) from e
 
         try:
             result = await anyio.to_thread.run_sync(_confirm_sync)
+        except ToolError:
+            raise
         except ValueError as ve:
-            result = f"Error: {ve}"
+            raise ToolError(f"Error: {ve}") from ve
         except ConnectError as ce:
-            result = f"Connection error to {router_name}: {ce}"
+            raise ToolError(f"Connection error to {router_name}: {ce}") from ce
         except Exception as e:
-            result = f"An error occurred: {e}"
+            raise ToolError(f"An error occurred: {e}") from e
 
     return [
         types.TextContent(
@@ -2380,11 +2404,12 @@ def _collect_cgnat_status(router_name: str, timeout: int, options: dict) -> dict
 
         def run(command: str) -> str:
             try:
-                return junos_device.cli(command, warning=False)
+                return _cli(junos_device, command, "text")
             except RpcTimeoutError:
                 raise
-            except RpcError as e:  # unsupported here must not hide the rest
-                return f"Error: {e}"
+            except (RpcError, ToolError) as e:
+                # unsupported here must not hide the rest
+                return f"Error: {' '.join(str(e).split())}"
 
         def pool_blocks(pool_name: str):
             # Same RPC and fields as JNPRAutomate/srx-pba-utility-mib pba-umib.py
@@ -2418,28 +2443,28 @@ async def handle_get_cgnat_status(
     sections = arguments.get("sections") or list(cgnat.DEFAULT_SECTIONS)
     host_ip = arguments.get("host_ip")
 
-    def text(message: str) -> list[types.ContentBlock]:
-        return [types.TextContent(type="text", text=message)]
+    def error(message: str):
+        raise ToolError(message)
 
     if router_name not in devices:
-        return text(f"Router {router_name} not found in the device mapping.")
+        return error(f"Router {router_name} not found in the device mapping.")
     if not isinstance(sections, list) or not all(s in cgnat.SECTIONS for s in sections):
-        return text(
+        return error(
             "Error: sections must be a list drawn from: " + ", ".join(cgnat.SECTIONS)
         )
     if host_ip is not None:
         try:
             host_ip = str(ipaddress.ip_address(str(host_ip).strip()))
         except ValueError:
-            return text(f"Error: host_ip '{host_ip}' is not a valid IP address.")
+            return error(f"Error: host_ip '{host_ip}' is not a valid IP address.")
     if "deterministic" in sections and not host_ip:
-        return text(
+        return error(
             "Error: the deterministic section lists every host, so it needs host_ip."
         )
     try:
         max_rows = int(arguments.get("max_rows", 50))
     except (TypeError, ValueError):
-        return text("Error: max_rows must be an integer.")
+        return error("Error: max_rows must be an integer.")
 
     options = {
         "sections": sections,
@@ -2453,11 +2478,11 @@ async def handle_get_cgnat_status(
             _collect_cgnat_status, router_name, timeout, options
         )
     except ValueError as ve:
-        return text(f"Error: {ve}")
+        return error(f"Error: {ve}")
     except ConnectError as ce:
-        return text(f"Connection error to {router_name}: {ce}")
+        return error(f"Connection error to {router_name}: {ce}")
     except Exception as e:
-        return text(f"An error occurred: {e}")
+        return error(f"An error occurred: {e}")
 
     status = {
         "router_name": router_name,
@@ -2465,29 +2490,7 @@ async def handle_get_cgnat_status(
         "execution_duration": round(time.time() - start_time, 3),
         **status,
     }
-    return text(json.dumps(status, indent=2))
-
-
-def _is_error_content(content_blocks: list[types.ContentBlock]) -> bool:
-    """Best-effort detection of tool-level failures from text responses."""
-    error_prefixes = (
-        "error:",
-        "failed",
-        "connection error",
-        "an error occurred",
-        "❌",
-        "blocked configuration rejected",
-        "blocked command rejected",
-        "unknown tool",
-    )
-
-    for content in content_blocks:
-        if isinstance(content, types.TextContent):
-            message = content.text.strip().lower()
-            if message.startswith(error_prefixes):
-                return True
-
-    return False
+    return [types.TextContent(type="text", text=json.dumps(status, indent=2))]
 
 
 # Tool registry mapping tool names to their handler functions
@@ -2537,7 +2540,7 @@ def create_mcp_server() -> Server:
             content_blocks = await handler(arguments, context=context)
             return content_blocks
 
-        return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
+        raise ToolError(f"Unknown tool: {name}")
 
     @app.list_resources()
     async def list_resources() -> list[types.Resource]:

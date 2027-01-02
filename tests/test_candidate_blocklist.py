@@ -28,6 +28,7 @@ import jmcp
 from jnpr.junos.exception import RpcError, RpcTimeoutError
 from tests.test_device_data import (
     COMMITTED_SET_CONFIG,
+    failure_text,
     get_device,
     mock_candidate_config,
     set_config_reply,
@@ -367,12 +368,10 @@ class LoadAndCommitCandidateBlocklistTests(_DeviceTestCase):
                     self.device, candidate=candidate, candidate_groups=groups
                 )
 
-                result = self._load(fmt, submitted)
+                text = failure_text(self._load, fmt, submitted)
 
-                text = result[0].text
                 self.assertIn("Blocked configuration rejected", text, name)
                 self.assertIn("rolled back", text)
-                self.assertTrue(jmcp._is_error_content(result))
                 self.cu.load.assert_called_once()
                 self.assert_nothing_committed()
                 self.cu.unlock.assert_called_once()
@@ -381,9 +380,9 @@ class LoadAndCommitCandidateBlocklistTests(_DeviceTestCase):
         mock_candidate_config(self.device, candidate=ROOT_PASSWORD_CANDIDATE)
         fmt, submitted, _, _ = BYPASS_FORMS["text"]
 
-        result = self._load(fmt, submitted, dry_run=True)
+        text = failure_text(self._load, fmt, submitted, dry_run=True)
 
-        self.assertIn("Blocked configuration rejected", result[0].text)
+        self.assertIn("Blocked configuration rejected", text)
         self.assert_nothing_committed()
 
     def test_benign_change_still_commits(self):
@@ -397,9 +396,9 @@ class LoadAndCommitCandidateBlocklistTests(_DeviceTestCase):
     def test_unreadable_candidate_fails_closed(self):
         self.device.rpc.get_config.side_effect = RpcError(rsp=None)
 
-        result = self._load("set", "set system host-name foo")
+        text = failure_text(self._load, "set", "set system host-name foo")
 
-        self.assertIn("Refusing to commit", result[0].text)
+        self.assertIn("Refusing to commit", text)
         self.assert_nothing_committed()
         self.cu.unlock.assert_called_once()
 
@@ -408,9 +407,9 @@ class LoadAndCommitCandidateBlocklistTests(_DeviceTestCase):
             self.device, "get-config", 30
         )
 
-        result = self._load("set", "set system host-name foo")
+        text = failure_text(self._load, "set", "set system host-name foo")
 
-        self.assertIn("Failed to load/commit configuration", result[0].text)
+        self.assertIn("Failed to load/commit configuration", text)
         self.cu.commit.assert_not_called()
         self.device.close.assert_called()
 
@@ -437,9 +436,8 @@ class RenderAndApplyCandidateBlocklistTests(_DeviceTestCase):
                     self.device, candidate=candidate, candidate_groups=groups
                 )
 
-                result = self._apply(submitted, fmt)
+                text = failure_text(self._apply, submitted, fmt)
 
-                text = result[0].text
                 self.assertIn("❌ router1: Blocked configuration rejected", text, name)
                 self.cu.load.assert_called_once()
                 self.assert_nothing_committed()
@@ -448,17 +446,17 @@ class RenderAndApplyCandidateBlocklistTests(_DeviceTestCase):
         mock_candidate_config(self.device, candidate=ROOT_PASSWORD_CANDIDATE)
         fmt, submitted, _, _ = BYPASS_FORMS["xml"]
 
-        result = self._apply(submitted, fmt, dry_run=True)
+        text = failure_text(self._apply, submitted, fmt, dry_run=True)
 
-        self.assertIn("Blocked configuration rejected", result[0].text)
+        self.assertIn("Blocked configuration rejected", text)
         self.assert_nothing_committed()
 
     def test_unreadable_candidate_fails_closed(self):
         self.device.rpc.get_config.side_effect = RpcError(rsp=None)
 
-        result = self._apply("set system host-name foo", "set")
+        text = failure_text(self._apply, "set system host-name foo", "set")
 
-        self.assertIn("Refusing to commit", result[0].text)
+        self.assertIn("Refusing to commit", text)
         self.assert_nothing_committed()
 
 

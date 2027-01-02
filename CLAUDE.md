@@ -95,7 +95,7 @@ The device configuration file must follow this structure:
 When modifying the server:
 
 1. **Adding new tools**: Register the handler in the `TOOL_HANDLERS` dict and declare its schema in `list_tools()`. A single `@app.call_tool()` dispatcher routes calls by name — there are no per-tool `@mcp.tool()` decorators, so a handler that isn't in `TOOL_HANDLERS` is never invoked.
-2. **Error handling**: Use try/except blocks around device operations to catch ConnectError and general exceptions
+2. **Error handling**: Raise `ToolError` with the text for the client when a call fails; it is returned with `isError: true`. Return content only on success. Use try/except blocks around device operations to turn ConnectError and general exceptions into a `ToolError`
 3. **Authentication**: Any changes must support both password and SSH key authentication types
 4. **Logging**: Use the global `log` logger for debugging (`logging.getLogger('jmcp-server')`)
 

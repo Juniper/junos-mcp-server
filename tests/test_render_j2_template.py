@@ -22,7 +22,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import jmcp
-from tests.test_device_data import get_device, mock_candidate_config
+from tests.test_device_data import failure_text, get_device, mock_candidate_config
 
 TEMPLATE = "set system host-name {{ name }}"
 VARS = "name: foo"
@@ -109,48 +109,55 @@ class RenderValidationTests(unittest.TestCase):
         mock_device_cls.assert_not_called()
 
     def test_missing_template_content(self):
-        result = _run({"vars_content": VARS})
-        self.assertIn("template_content is required", result[0].text)
+        text = failure_text(_run, {"vars_content": VARS})
+        self.assertIn("template_content is required", text)
 
     def test_missing_vars_content(self):
-        result = _run({"template_content": TEMPLATE})
-        self.assertIn("vars_content is required", result[0].text)
+        text = failure_text(_run, {"template_content": TEMPLATE})
+        self.assertIn("vars_content is required", text)
 
     def test_invalid_yaml(self):
-        result = _run({"template_content": TEMPLATE, "vars_content": "name: [unclosed"})
-        self.assertIn("❌ Error parsing YAML content", result[0].text)
+        text = failure_text(
+            _run, {"template_content": TEMPLATE, "vars_content": "name: [unclosed"}
+        )
+        self.assertIn("❌ Error parsing YAML content", text)
 
     def test_non_mapping_vars(self):
-        result = _run({"template_content": TEMPLATE, "vars_content": "- a\n- b\n"})
-        self.assertIn("must be a YAML mapping", result[0].text)
-        self.assertIn("got list", result[0].text)
+        text = failure_text(
+            _run, {"template_content": TEMPLATE, "vars_content": "- a\n- b\n"}
+        )
+        self.assertIn("must be a YAML mapping", text)
+        self.assertIn("got list", text)
 
     def test_undefined_variable_fails_render(self):
         # A typo'd/missing variable must fail loudly, not render as an empty
         # string that could load broken config onto a device.
-        result = _run({"template_content": TEMPLATE, "vars_content": "wrong_key: foo"})
-        self.assertIn("❌ Error rendering template", result[0].text)
-        self.assertIn("'name' is undefined", result[0].text)
+        text = failure_text(
+            _run, {"template_content": TEMPLATE, "vars_content": "wrong_key: foo"}
+        )
+        self.assertIn("❌ Error rendering template", text)
+        self.assertIn("'name' is undefined", text)
 
     def test_empty_rendered_config(self):
-        result = _run(
-            {"template_content": "{# only a comment #}", "vars_content": VARS}
+        text = failure_text(
+            _run, {"template_content": "{# only a comment #}", "vars_content": VARS}
         )
-        self.assertIn("rendered configuration is empty", result[0].text)
+        self.assertIn("rendered configuration is empty", text)
 
     def test_invalid_config_format_override(self):
-        result = _run(_apply_args(config_format="json"))
-        self.assertIn("invalid config_format 'json'", result[0].text)
+        text = failure_text(_run, _apply_args(config_format="json"))
+        self.assertIn("invalid config_format 'json'", text)
 
     def test_apply_without_routers(self):
-        result = _run(
+        text = failure_text(
+            _run,
             {
                 "template_content": TEMPLATE,
                 "vars_content": VARS,
                 "apply_config": True,
-            }
+            },
         )
-        self.assertIn("router_name or router_names must be provided", result[0].text)
+        self.assertIn("router_name or router_names must be provided", text)
 
 
 class RenderApplyTests(unittest.TestCase):
@@ -176,21 +183,22 @@ class RenderApplyTests(unittest.TestCase):
     def test_unknown_router_fails_fast(self, mock_device_cls):
         # One bad name aborts the whole call before any device is touched —
         # a partial fleet application is worse than none.
-        result = _run(_apply_args(router_names=["router1", "ghost"]))
-        self.assertIn("ghost", result[0].text)
-        self.assertIn("No configuration was applied", result[0].text)
+        text = failure_text(_run, _apply_args(router_names=["router1", "ghost"]))
+        self.assertIn("ghost", text)
+        self.assertIn("No configuration was applied", text)
         mock_device_cls.assert_not_called()
 
     @patch("jmcp.Device")
     def test_blocklist_rejects_rendered_config(self, mock_device_cls):
-        result = _run(
+        text = failure_text(
+            _run,
             _apply_args(
                 template_content=(
                     "set system root-authentication plain-text-password {{ name }}"
                 )
-            )
+            ),
         )
-        self.assertIn("Blocked configuration rejected", result[0].text)
+        self.assertIn("Blocked configuration rejected", text)
         mock_device_cls.assert_not_called()
 
     @patch("jmcp.Config")
@@ -345,9 +353,8 @@ class RenderApplyTests(unittest.TestCase):
 
         mock_config_cls.side_effect = _config_factory
 
-        result = _run(_apply_args(router_names=["router1", "router3"]))
+        text = failure_text(_run, _apply_args(router_names=["router1", "router3"]))
 
-        text = result[0].text
         self.assertIn(
             "❌ router1: Failed to apply configuration: commit exploded", text
         )
@@ -379,11 +386,11 @@ class RenderApplyTests(unittest.TestCase):
         cu.rollback.side_effect = RuntimeError("rollback failed")
         mock_config_cls.return_value = _make_config_cm(cu)
 
-        result = _run(_apply_args(dry_run=True))
+        text = failure_text(_run, _apply_args(dry_run=True))
 
         self.assertIn(
             "❌ router1: Failed to apply configuration: rollback failed",
-            result[0].text,
+            text,
         )
         mock_device.close.assert_called()
         self.assertIsNone(jmcp.connection_pool._connections["router1"]["device"])
@@ -414,11 +421,11 @@ class RenderApplyTests(unittest.TestCase):
         cu.commit_check.return_value = False
         mock_config_cls.return_value = _make_config_cm(cu)
 
-        result = _run(_apply_args())
+        text = failure_text(_run, _apply_args())
 
         self.assertIn(
             "❌ router1: Commit check failed - configuration has errors",
-            result[0].text,
+            text,
         )
         cu.rollback.assert_called_once()
         cu.commit.assert_not_called()
@@ -437,27 +444,32 @@ class SandboxTests(unittest.TestCase):
         return _run({"template_content": template, "vars_content": VARS})[0].text
 
     def test_mro_walk_is_rejected(self):
-        text = self._render("{{ ''.__class__.__mro__[1].__subclasses__() }}")
+        text = failure_text(
+            self._render, "{{ ''.__class__.__mro__[1].__subclasses__() }}"
+        )
         self.assertIn("rejected by the Jinja2 sandbox", text)
         self.assertNotIn("<class", text)
 
     def test_global_function_globals_walk_is_rejected(self):
-        text = self._render(
-            "{{ cycler.__init__.__globals__.os.popen('echo PWNED').read() }}"
+        text = failure_text(
+            self._render,
+            "{{ cycler.__init__.__globals__.os.popen('echo PWNED').read() }}",
         )
         self.assertIn("rejected by the Jinja2 sandbox", text)
         self.assertNotIn("PWNED", text)
 
     def test_attr_filter_bypass_is_rejected(self):
-        text = self._render(
-            "{{ ''|attr('__class__')|attr('__mro__')|list|last|attr('__subclasses__')() }}"
+        text = failure_text(
+            self._render,
+            "{{ ''|attr('__class__')|attr('__mro__')|list|last|attr('__subclasses__')() }}",
         )
         self.assertNotIn("<class", text)
         self.assertTrue(text.startswith("❌ Error"), text)
 
     def test_builtins_via_self_are_rejected(self):
-        text = self._render(
-            "{{ self.__init__.__globals__.__builtins__.open('/etc/hostname').read() }}"
+        text = failure_text(
+            self._render,
+            "{{ self.__init__.__globals__.__builtins__.open('/etc/hostname').read() }}",
         )
         self.assertTrue(text.startswith("❌ Error"), text)
 

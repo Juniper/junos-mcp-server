@@ -448,7 +448,7 @@ class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
         }[path]
         device.rpc.retrieve_source_nat_pool_information.return_value = reply
         run = fake_run(ALL_OUTPUTS)
-        device.cli.side_effect = lambda command, warning=False: run(command)
+        device.rpc.cli.side_effect = lambda command, format: run(command)
         mock_device_class.return_value = device
 
         result = await jmcp.handle_get_cgnat_status(
@@ -460,7 +460,7 @@ class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
         device.rpc.retrieve_source_nat_pool_information.assert_called_with(
             normalize=True, pool_name="src-pba-5"
         )
-        sent = [c.args[0] for c in device.cli.call_args_list]
+        sent = [c.kwargs["command"] for c in device.rpc.cli.call_args_list]
         self.assertTrue(sent)
         self.assertTrue(all(c.startswith("show ") for c in sent))
         self.assertIn("show security nat source port-block host-ip 10.5.0.6", sent)
@@ -474,13 +474,13 @@ class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
                 device.connected = False  # as PyEZ does
             raise error
 
-        def cli(command, warning=False):
+        def cli(command, format):
             return fail(cli_error) if cli_error else run(command)
 
         def rpc(**kwargs):
             return fail(rpc_error)
 
-        device.cli.side_effect = cli
+        device.rpc.cli.side_effect = cli
         device.rpc.retrieve_source_nat_pool_information.side_effect = rpc
         return device
 
@@ -505,10 +505,10 @@ class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
                     healthy = self._device(rpc_error=RpcError())
                     mock_device_class.side_effect = [dead, healthy]
 
-                    result = await self._status_text()
-                    self.assertTrue(jmcp._is_error_content(result), result[0].text)
+                    with self.assertRaises(jmcp.ToolError):
+                        await self._status_text()
                     failing = (
-                        dead.cli
+                        dead.rpc.cli
                         if where == "cli"
                         else dead.rpc.retrieve_source_nat_pool_information
                     )
@@ -517,19 +517,19 @@ class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
 
                     # The next call opens a fresh session.
                     json.loads((await self._status_text())[0].text)
-                    healthy.cli.assert_called()
+                    healthy.rpc.cli.assert_called()
 
     @patch("jmcp.Device")
     async def test_unsupported_command_does_not_hide_the_rest(self, mock_device_class):
         device = self._device(rpc_error=RpcError())
         run = fake_run(ALL_OUTPUTS)
 
-        def cli(command, warning=False):
+        def cli(command, format):
             if command == "show security log statistics":
                 raise RpcError()
             return run(command)
 
-        device.cli.side_effect = cli
+        device.rpc.cli.side_effect = cli
         mock_device_class.return_value = device
         payload = json.loads((await self._status_text())[0].text)
         self.assertIn("log_statistics", payload["errors"])
@@ -546,10 +546,8 @@ class CgnatHandlerTests(unittest.IsolatedAsyncioTestCase):
             {"router_name": "srx1", "sections": ["deterministic"]},
         ]
         for args in bad:
-            text = (await jmcp.handle_get_cgnat_status(args, context=ctx))[0].text
-            self.assertTrue(
-                text.startswith("Error") or "not found" in text, msg=f"{args}: {text}"
-            )
+            with self.subTest(args=args), self.assertRaises(jmcp.ToolError):
+                await jmcp.handle_get_cgnat_status(args, context=ctx)
 
 
 if __name__ == "__main__":

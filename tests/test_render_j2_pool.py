@@ -18,7 +18,7 @@ if str(ROOT_DIR) not in sys.path:
 
 import jmcp
 from jnpr.junos.exception import UnlockError
-from tests.test_device_data import get_device, mock_candidate_config
+from tests.test_device_data import failure_text, get_device, mock_candidate_config
 
 TEMPLATE = "set system host-name {{ name }}"
 VARS = "name: foo"
@@ -121,11 +121,12 @@ class RenderJ2PoolTests(unittest.TestCase):
         cfg_cm.__exit__.side_effect = UnlockError(rsp=None)
         mock_config_cls.return_value = cfg_cm
 
-        result = asyncio.run(
-            jmcp.handle_render_and_apply_j2_template(_apply_args(), _make_context())
+        text = failure_text(
+            asyncio.run,
+            jmcp.handle_render_and_apply_j2_template(_apply_args(), _make_context()),
         )
 
-        self.assertIn("❌ router1: Failed to apply configuration", result[0].text)
+        self.assertIn("❌ router1: Failed to apply configuration", text)
         mock_device.close.assert_called()
         self.assertIsNone(jmcp.connection_pool._connections["router1"]["device"])
 

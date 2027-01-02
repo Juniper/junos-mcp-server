@@ -26,7 +26,7 @@ if str(ROOT_DIR) not in sys.path:
 import jmcp
 from jnpr.junos.exception import CommitError, RpcError, RpcTimeoutError
 from lxml import etree
-from tests.test_device_data import get_device, mock_candidate_config
+from tests.test_device_data import failure_text, get_device, mock_candidate_config
 
 CONFIG = "set system host-name foo"
 DIFF = "+ set system host-name foo"
@@ -337,7 +337,7 @@ class LoadAndCommitTests(_DeviceTestCase):
             "</rpc-error></rpc-reply>"
         )
         self.cu.commit_check.side_effect = CommitError(rsp=rsp)
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed commit check on router1"))
         self.assertIn("missing mandatory statement", text)
         self.cu.commit.assert_not_called()
@@ -347,7 +347,7 @@ class LoadAndCommitTests(_DeviceTestCase):
     def test_commit_check_error_dict_does_not_commit(self):
         # PyEZ can return a truthy error dict instead of raising.
         self.cu.commit_check.return_value = {"message": "rpc error"}
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed commit check on router1"))
         self.assertIn("rpc error", text)
         self.cu.commit.assert_not_called()
@@ -355,13 +355,13 @@ class LoadAndCommitTests(_DeviceTestCase):
 
     def test_commit_check_false_does_not_commit(self):
         self.cu.commit_check.return_value = False
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed commit check on router1"))
         self.cu.commit.assert_not_called()
 
     def test_commit_check_rpc_error_rolls_back(self):
         self.cu.commit_check.side_effect = RpcError()
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed to load/commit configuration"))
         self.cu.commit.assert_not_called()
         self.cu.rollback.assert_called_once()
@@ -370,7 +370,7 @@ class LoadAndCommitTests(_DeviceTestCase):
 
     def test_commit_check_timeout_rolls_back_and_evicts_session(self):
         self.cu.commit_check.side_effect = self.timeout_error()
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed to load/commit configuration"))
         self.cu.commit.assert_not_called()
         self.cu.rollback.assert_called_once()
@@ -395,7 +395,7 @@ class LoadAndCommitTests(_DeviceTestCase):
 
     def test_confirmed_commit_timeout_warns_it_may_have_landed(self):
         self.cu.commit.side_effect = self.timeout_error()
-        text = self._run(confirm_timeout_mins=5)
+        text = failure_text(self._run, confirm_timeout_mins=5)
         self.assertTrue(text.startswith("Failed to load/commit configuration"))
         self.assertIn("may still have landed on router1", text)
         self.assertIn("show system commit", text)
@@ -403,19 +403,15 @@ class LoadAndCommitTests(_DeviceTestCase):
 
     def test_plain_commit_timeout_has_no_confirm_warning(self):
         self.cu.commit.side_effect = self.timeout_error()
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed to load/commit configuration"))
         self.assertNotIn("may still have landed", text)
         self.device.close.assert_called()
 
     def test_invalid_confirm_timeout_never_touches_device(self):
-        text = self._run(confirm_timeout_mins=0)
+        text = failure_text(self._run, confirm_timeout_mins=0)
         self.assertTrue(text.startswith("Error: confirm_timeout_mins"))
         self.mock_config_cls.assert_not_called()
-
-    def test_error_results_are_flagged(self):
-        self.cu.commit_check.return_value = False
-        self.assertTrue(jmcp._is_error_content(self._call()))
 
     def test_load_fails_on_warnings_by_default(self):
         self._run()
@@ -469,7 +465,7 @@ class LoadAndCommitTests(_DeviceTestCase):
             {"a": 1},
         ):
             with self.subTest(bad=bad):
-                text = self._run(ignore_warnings=bad)
+                text = failure_text(self._run, ignore_warnings=bad)
                 self.assertTrue(text.startswith("Error: ignore_warnings"))
         self.mock_config_cls.assert_not_called()
 
@@ -478,13 +474,11 @@ class LoadAndCommitTests(_DeviceTestCase):
         for overrides in ({"dry_run": True}, {}, {"confirm_timeout_mins": 5}):
             with self.subTest(**overrides):
                 self.cu.reset_mock()
-                result = self._call(**overrides)
-                text = result[0].text
+                text = failure_text(self._call, **overrides)
                 self.assertTrue(
                     text.startswith("Error: a commit confirmed is pending on router1")
                 )
                 self.assertIn("confirm_commit", text)
-                self.assertTrue(jmcp._is_error_content(result))
                 # Refused before loading: no candidate change, no check, no commit.
                 self.cu.load.assert_not_called()
                 self.cu.commit_check.assert_not_called()
@@ -493,7 +487,7 @@ class LoadAndCommitTests(_DeviceTestCase):
 
     def test_refused_while_pending_without_comment(self):
         self.set_commit_information(PENDING_NO_COMMENT)
-        text = self._run(dry_run=True)
+        text = failure_text(self._run, dry_run=True)
         self.assertTrue(text.startswith("Error: a commit confirmed is pending"))
         self.cu.commit_check.assert_not_called()
 
@@ -526,7 +520,7 @@ class RenderJ2ConfirmTests(_DeviceTestCase):
         self.assertIsNone(self.cu.commit.call_args.kwargs.get("confirm"))
 
     def test_invalid_confirm_timeout_rejected(self):
-        text = self._run(confirm_timeout_mins=70000)
+        text = failure_text(self._run, confirm_timeout_mins=70000)
         self.assertTrue(text.startswith("❌ Error: confirm_timeout_mins"))
         self.mock_config_cls.assert_not_called()
 
@@ -535,7 +529,7 @@ class RenderJ2ConfirmTests(_DeviceTestCase):
         for overrides in ({"dry_run": True}, {}):
             with self.subTest(**overrides):
                 self.cu.reset_mock()
-                text = self._run(**overrides)
+                text = failure_text(self._run, **overrides)
                 self.assertIn("❌ router1: a commit confirmed is pending", text)
                 self.cu.load.assert_not_called()
                 self.cu.commit_check.assert_not_called()
@@ -543,7 +537,7 @@ class RenderJ2ConfirmTests(_DeviceTestCase):
 
     def test_confirmed_commit_timeout_warns_it_may_have_landed(self):
         self.cu.commit.side_effect = self.timeout_error()
-        text = self._run(confirm_timeout_mins=10)
+        text = failure_text(self._run, confirm_timeout_mins=10)
         self.assertIn("Failed to apply configuration", text)
         self.assertIn("may still have landed on router1", text)
 
@@ -576,19 +570,16 @@ class ConfirmCommitTests(_DeviceTestCase):
             with self.subTest(state=state[:40]):
                 self.cu.reset_mock()
                 self.set_commit_information(state)
-                result = self._call()
+                text = failure_text(self._call)
                 self.assertTrue(
-                    result[0].text.startswith(
-                        "Error: No pending commit confirmed on router1"
-                    )
+                    text.startswith("Error: No pending commit confirmed on router1")
                 )
-                self.assertTrue(jmcp._is_error_content(result))
                 self.cu.commit.assert_not_called()
                 self.cu.unlock.assert_called_once()
 
     def test_refuses_when_candidate_is_dirty(self):
         self.cu.diff.return_value = DIFF
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed to confirm commit on router1"))
         self.assertIn(DIFF, text)
         self.cu.commit.assert_not_called()
@@ -596,13 +587,13 @@ class ConfirmCommitTests(_DeviceTestCase):
 
     def test_lock_failure(self):
         self.cu.lock.side_effect = RuntimeError("configuration database locked")
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed to lock configuration"))
         self.cu.commit.assert_not_called()
 
     def test_commit_error_unlocks_and_keeps_session(self):
         self.cu.commit.side_effect = RuntimeError("boom")
-        text = self._run()
+        text = failure_text(self._run)
         self.assertEqual(text, "Failed to confirm commit on router1: boom")
         self.cu.unlock.assert_called_once()
         self.device.close.assert_not_called()
@@ -610,13 +601,13 @@ class ConfirmCommitTests(_DeviceTestCase):
     def test_commit_error_with_failed_unlock_evicts_session(self):
         self.cu.commit.side_effect = RuntimeError("boom")
         self.cu.unlock.side_effect = RuntimeError("unlock failed")
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed to confirm commit on router1"))
         self.device.close.assert_called()
 
     def test_commit_timeout_evicts_session_and_warns(self):
         self.cu.commit.side_effect = self.timeout_error()
-        text = self._run()
+        text = failure_text(self._run)
         self.assertTrue(text.startswith("Failed to confirm commit on router1"))
         self.assertIn("may or may not have reached the device", text)
         self.assertIn("show system commit", text)
@@ -624,7 +615,7 @@ class ConfirmCommitTests(_DeviceTestCase):
         self.device.close.assert_called()
 
     def test_unknown_router(self):
-        text = self._run("nope")
+        text = failure_text(self._run, "nope")
         self.assertIn("not found", text)
         self.mock_config_cls.assert_not_called()
 
