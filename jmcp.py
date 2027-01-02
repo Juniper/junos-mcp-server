@@ -86,6 +86,9 @@ devices = {}
 # Junos MCP Server
 JUNOS_MCP = "jmcp-server"
 
+# The only place that defines the version; pyproject.toml reads it from here.
+__version__ = "1.2.0"
+
 
 class ConnectionPool:
     """Thread-safe SSH connection pool for Junos devices.
@@ -2513,7 +2516,7 @@ TOOL_HANDLERS = {
 
 def create_mcp_server() -> Server:
     """Create and configure the MCP server with all tools"""
-    app = Server(JUNOS_MCP, version="1.1.0")
+    app = Server(JUNOS_MCP, version=__version__)
 
     @app.call_tool()
     async def call_tool(name: str, arguments: dict) -> types.CallToolResult:
