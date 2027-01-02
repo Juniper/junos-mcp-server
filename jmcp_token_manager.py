@@ -39,27 +39,40 @@ def generate_token() -> str:
 
 
 def load_tokens() -> Dict[str, Any]:
-    """Load tokens from file, return empty dict if file doesn't exist"""
-    if not os.path.exists(TOKENS_FILE):
-        return {}
+    """Load tokens from file, return empty dict if it doesn't exist or is empty
 
+    Content that cannot be parsed raises ValueError. It may still hold tokens,
+    and a caller that took it for "no tokens" would overwrite them.
+    """
     try:
         with open(TOKENS_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, FileNotFoundError):
+            content = f.read()
+        return json.loads(content) if content.strip() else {}
+    except FileNotFoundError:
         return {}
+    except ValueError as e:
+        raise ValueError(f"token file '{TOKENS_FILE}' is not valid JSON: {e}") from e
 
 
 def save_tokens(tokens: Dict[str, Any]) -> None:
-    """Save tokens to file"""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    """Save tokens to file
+
+    Serialising, opening and fixing the permissions come before the old content
+    is touched, so a failure there loses no tokens. The file is rewritten in
+    place rather than replaced: a container that mounts it would keep reading
+    the old file, and a revoked token would stay valid there.
+    """
+    content = json.dumps(tokens, indent=2)
+    flags = os.O_WRONLY | os.O_CREAT
     flags |= getattr(os, "O_NOFOLLOW", 0)
     file_descriptor = os.open(TOKENS_FILE, flags, 0o600)
     try:
-        os.fchmod(file_descriptor, 0o600)
+        if hasattr(os, "fchmod"):  # missing on Windows before Python 3.13
+            os.fchmod(file_descriptor, 0o600)
         with os.fdopen(file_descriptor, "w", encoding="utf-8") as f:
             file_descriptor = -1
-            json.dump(tokens, f, indent=2)
+            f.write(content)
+            f.truncate()
     finally:
         if file_descriptor != -1:
             os.close(file_descriptor)
@@ -143,7 +156,10 @@ def show_token_command(token_id: str) -> None:
 
 def validate_token(token: str) -> bool:
     """Validate if a token exists in the tokens file"""
-    tokens = load_tokens()
+    try:
+        tokens = load_tokens()
+    except ValueError:
+        return False
 
     presented_token = token.encode("utf-8")
     token_is_valid = False
