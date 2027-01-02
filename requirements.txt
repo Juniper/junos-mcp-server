@@ -6,8 +6,9 @@ jinja2>=3.1.6
 junos-eznc>=2.7.4
 jxmlease>=1.0.3
 lxml>=6.0.0
-# mcp 2.0 removed ServerSessionT / streamablehttp_client; stay on 1.x until migrated
-mcp[cli]>=1.12.2,<2.0
+# mcp 2.0 removed ServerSessionT / streamablehttp_client; stay on 1.x until migrated.
+# 1.30 is the first tested release where call_tool accepts a CallToolResult.
+mcp[cli]>=1.30.0,<2.0
 ncclient>=0.6.15
 paramiko>=3.5.1,<4.0
 psutil>=7.0.0

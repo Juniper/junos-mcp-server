@@ -961,6 +961,35 @@ class BearerTokenMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+class ToolContent(list[types.ContentBlock]):
+    """Tool response blocks with an explicit failure flag for the MCP layer."""
+
+    def __init__(
+        self,
+        blocks: Iterable[types.ContentBlock],
+        *,
+        is_error: bool = False,
+    ):
+        super().__init__(blocks)
+        self.is_error = is_error
+
+
+def _text_indicates_error(text: str) -> bool:
+    """Classify raw text returned by a device as a command failure."""
+    return (
+        text.lstrip()
+        .lower()
+        .startswith(
+            (
+                "error:",
+                "connection error",
+                "an error occurred",
+                "permission denied",
+            )
+        )
+    )
+
+
 async def handle_execute_junos_command(
     arguments: dict, context: Context
 ) -> list[types.ContentBlock]:
@@ -975,8 +1004,10 @@ async def handle_execute_junos_command(
     is_blocked, blocked_message = check_command_blocklist(command)
     if is_blocked:
         result = blocked_message
+        is_error = True
     elif router_name not in devices:
         result = f"Router {router_name} not found in the device mapping."
+        is_error = True
     else:
         log.debug(
             "Executing command %s on router %s with timeout %ss",
@@ -987,6 +1018,7 @@ async def handle_execute_junos_command(
         result = await anyio.to_thread.run_sync(
             _run_junos_cli_command, router_name, command, timeout, output_format
         )
+        is_error = _text_indicates_error(result)
 
     if output_format != "text" and (
         is_blocked
@@ -1012,7 +1044,7 @@ async def handle_execute_junos_command(
         },
     )
     log.debug("content block: %s", content_block)
-    return [content_block]
+    return ToolContent([content_block], is_error=is_error)
 
 
 async def handle_execute_junos_command_batch(
@@ -1058,32 +1090,43 @@ async def handle_execute_junos_command_batch(
     # if we know it will fail
 
     if not router_names:
-        return [
-            types.TextContent(
-                type="text",
-                text="Error: router_names list is required and cannot be empty",
-            )
-        ]
+        return ToolContent(
+            [
+                types.TextContent(
+                    type="text",
+                    text="Error: router_names list is required and cannot be empty",
+                )
+            ],
+            is_error=True,
+        )
 
     if not command:
-        return [types.TextContent(type="text", text="Error: command is required")]
+        return ToolContent(
+            [types.TextContent(type="text", text="Error: command is required")],
+            is_error=True,
+        )
 
     is_blocked, blocked_message = check_command_blocklist(command)
     if is_blocked:
-        return [types.TextContent(type="text", text=blocked_message)]
+        return ToolContent(
+            [types.TextContent(type="text", text=blocked_message)], is_error=True
+        )
 
     # Validate all routers exist before executing - prevents partial failures
     invalid_routers = [r for r in router_names if r not in devices]
     if invalid_routers:
-        return [
-            types.TextContent(
-                type="text",
-                text=(
-                    "Error: The following routers not found in device mapping: "
-                    f"{', '.join(invalid_routers)}"
-                ),
-            )
-        ]
+        return ToolContent(
+            [
+                types.TextContent(
+                    type="text",
+                    text=(
+                        "Error: The following routers not found in device mapping: "
+                        f"{', '.join(invalid_routers)}"
+                    ),
+                )
+            ],
+            is_error=True,
+        )
 
     log.info(
         "Executing batch command on %s routers in parallel: %s",
@@ -1143,13 +1186,7 @@ async def handle_execute_junos_command_batch(
                 output_format,
             )
 
-            # Determine if this was a success or error based on result content
-            # (the _run_junos_cli_command returns error messages as strings)
-            is_error = (
-                result.startswith("Connection error")
-                or result.startswith("An error occurred")
-                or result.startswith("Error:")
-            )
+            is_error = _text_indicates_error(result)
             status = "failed" if is_error else "success"
 
         except Exception as e:
@@ -1268,7 +1305,7 @@ async def handle_execute_junos_command_batch(
         },
     )
 
-    return [content_block]
+    return ToolContent([content_block], is_error=failed_count > 0)
 
 
 async def handle_get_junos_config(
@@ -1279,6 +1316,7 @@ async def handle_get_junos_config(
 
     if router_name not in devices:
         result = f"Router {router_name} not found in the device mapping."
+        is_error = True
     else:
         log.debug("Getting configuration from router %s", router_name)
         result = await anyio.to_thread.run_sync(
@@ -1286,13 +1324,14 @@ async def handle_get_junos_config(
             router_name,
             "show configuration | display inheritance no-comments | display set | no-more",
         )
+        is_error = _text_indicates_error(result)
 
     content_block = types.TextContent(
         type="text", text=result, annotations={"router_name": router_name}
     )
     log.debug("content block: %s", content_block)
 
-    return [content_block]
+    return ToolContent([content_block], is_error=is_error)
 
 
 async def handle_junos_config_diff(
@@ -1304,6 +1343,7 @@ async def handle_junos_config_diff(
 
     if router_name not in devices:
         result = f"Router {router_name} not found in the device mapping."
+        is_error = True
     else:
         log.debug(
             "Getting configuration diff from router %s for version %s",
@@ -1315,6 +1355,7 @@ async def handle_junos_config_diff(
             router_name,
             f"show configuration | compare rollback {version}",
         )
+        is_error = _text_indicates_error(result)
 
     content_block = types.TextContent(
         type="text",
@@ -1323,7 +1364,7 @@ async def handle_junos_config_diff(
     )
     log.debug("content block: %s", content_block)
 
-    return [content_block]
+    return ToolContent([content_block], is_error=is_error)
 
 
 def _detect_config_format(rendered_config: str) -> str:
@@ -1729,8 +1770,10 @@ async def handle_render_and_apply_j2_template(
     config_format_override = arguments.get("config_format", None)
     timeout = get_timeout_with_fallback(arguments.get("timeout"))
 
-    def _error(message: str) -> list[types.ContentBlock]:
-        return [types.TextContent(type="text", text=message)]
+    def _error(message: str) -> ToolContent:
+        return ToolContent(
+            [types.TextContent(type="text", text=message)], is_error=True
+        )
 
     try:
         confirm_timeout = _parse_confirm_timeout(arguments.get("confirm_timeout_mins"))
@@ -1812,16 +1855,18 @@ async def handle_render_and_apply_j2_template(
             "To apply this configuration to devices, set apply_config=true and provide "
             "router_name or router_names.\n"
         )
-        return [
-            types.TextContent(
-                type="text",
-                text=result_text,
-                annotations={
-                    "rendered_config": rendered_config,
-                    "variables": str(variables),
-                },
-            )
-        ]
+        return ToolContent(
+            [
+                types.TextContent(
+                    type="text",
+                    text=result_text,
+                    annotations={
+                        "rendered_config": rendered_config,
+                        "variables": str(variables),
+                    },
+                )
+            ]
+        )
 
     if not targets:
         return _error(
@@ -1911,19 +1956,23 @@ async def handle_render_and_apply_j2_template(
         "**Results:**\n" + summary + "\n"
     )
 
-    return [
-        types.TextContent(
-            type="text",
-            text=final_text,
-            annotations={
-                "router_names": targets,
-                "rendered_config": rendered_config,
-                "dry_run": dry_run,
-                "confirm_timeout_mins": confirm_timeout,
-                "variables": str(variables),
-            },
-        )
-    ]
+    has_errors = any(level == "error" for _, msgs in outcomes for level, _ in msgs)
+    return ToolContent(
+        [
+            types.TextContent(
+                type="text",
+                text=final_text,
+                annotations={
+                    "router_names": targets,
+                    "rendered_config": rendered_config,
+                    "dry_run": dry_run,
+                    "confirm_timeout_mins": confirm_timeout,
+                    "variables": str(variables),
+                },
+            )
+        ],
+        is_error=has_errors,
+    )
 
 
 async def handle_gather_device_facts(
@@ -1935,6 +1984,7 @@ async def handle_gather_device_facts(
 
     if router_name not in devices:
         result = f"Router {router_name} not found in the device mapping."
+        is_error = True
     else:
         log.debug("Getting facts from router %s with timeout %ss", router_name, timeout)
 
@@ -1955,19 +2005,23 @@ async def handle_gather_device_facts(
 
         try:
             result = await anyio.to_thread.run_sync(_gather_facts_sync)
+            is_error = False
         except ValueError as ve:
             result = f"Error: {ve}"
+            is_error = True
         except ConnectError as ce:
             result = f"Connection error to {router_name}: {ce}"
+            is_error = True
         except Exception as e:
             result = f"An error occurred: {e}"
+            is_error = True
 
     content_block = types.TextContent(
         type="text", text=result, annotations={"router_name": router_name}
     )
     log.debug("content block: %s", content_block)
 
-    return [content_block]
+    return ToolContent([content_block], is_error=is_error)
 
 
 async def handle_get_router_list(
@@ -2005,7 +2059,7 @@ async def handle_get_router_list(
     content_block = types.TextContent(type="text", text=result)
 
     log.debug("content block: %s", content_block)
-    return [content_block]
+    return ToolContent([content_block])
 
 
 async def handle_execute_pfe_command(
@@ -2022,13 +2076,16 @@ async def handle_execute_pfe_command(
     is_blocked, blocked_message = check_command_blocklist(command)
     if is_blocked:
         result_text = blocked_message
+        is_error = True
     elif not isinstance(devices, dict):
         result_text = (
             "Error: Devices mapping is not a dictionary. "
             "Check devices.json format and loading logic."
         )
+        is_error = True
     elif router_name not in devices:
         result_text = f"Router {router_name} not found in the device mapping."
+        is_error = True
     else:
         log.debug(
             "Executing command %s on router %s with timeout %ss",
@@ -2042,9 +2099,11 @@ async def handle_execute_pfe_command(
         if isinstance(result, dict):
             # Normal case: RPC succeeded, result is a dict keyed by target
             result_text = result.get(target, str(result))
+            is_error = _text_indicates_error(result_text)
         elif isinstance(result, str):
             # Error case: result is a string error message
             result_text = result
+            is_error = True
         else:
             # Unexpected type: convert to string and log warning
             log.warning(
@@ -2052,6 +2111,7 @@ async def handle_execute_pfe_command(
                 type(result),
             )
             result_text = str(result)
+            is_error = True
 
     end_time = time.time()
     end_timestamp = datetime.now(timezone.utc).isoformat()
@@ -2071,7 +2131,7 @@ async def handle_execute_pfe_command(
         },
     )
     log.debug("content block: %s", content_block)
-    return [content_block]
+    return ToolContent([content_block], is_error=is_error)
 
 
 async def handle_load_and_commit_config(
@@ -2255,6 +2315,13 @@ async def handle_load_and_commit_config(
         except Exception as e:
             result = f"An error occurred: {e}"
 
+    is_error = not result.startswith(
+        (
+            "Configuration successfully loaded and committed",
+            "Dry run: commit check passed",
+            "No configuration changes detected",
+        )
+    )
     content_block = types.TextContent(
         type="text",
         text=result,
@@ -2269,7 +2336,7 @@ async def handle_load_and_commit_config(
         },
     )
 
-    return [content_block]
+    return ToolContent([content_block], is_error=is_error)
 
 
 async def handle_confirm_commit(
@@ -2358,13 +2425,17 @@ async def handle_confirm_commit(
         except Exception as e:
             result = f"An error occurred: {e}"
 
-    return [
-        types.TextContent(
-            type="text",
-            text=result,
-            annotations={"router_name": router_name},
-        )
-    ]
+    is_error = not result.startswith("Pending commit on ")
+    return ToolContent(
+        [
+            types.TextContent(
+                type="text",
+                text=result,
+                annotations={"router_name": router_name},
+            )
+        ],
+        is_error=is_error,
+    )
 
 
 def _collect_cgnat_status(router_name: str, timeout: int, options: dict) -> dict:
@@ -2418,28 +2489,37 @@ async def handle_get_cgnat_status(
     sections = arguments.get("sections") or list(cgnat.DEFAULT_SECTIONS)
     host_ip = arguments.get("host_ip")
 
-    def text(message: str) -> list[types.ContentBlock]:
-        return [types.TextContent(type="text", text=message)]
+    def text(message: str, *, is_error: bool = False) -> ToolContent:
+        return ToolContent(
+            [types.TextContent(type="text", text=message)], is_error=is_error
+        )
 
     if router_name not in devices:
-        return text(f"Router {router_name} not found in the device mapping.")
+        return text(
+            f"Router {router_name} not found in the device mapping.", is_error=True
+        )
     if not isinstance(sections, list) or not all(s in cgnat.SECTIONS for s in sections):
         return text(
-            "Error: sections must be a list drawn from: " + ", ".join(cgnat.SECTIONS)
+            "Error: sections must be a list drawn from: " + ", ".join(cgnat.SECTIONS),
+            is_error=True,
         )
     if host_ip is not None:
         try:
             host_ip = str(ipaddress.ip_address(str(host_ip).strip()))
         except ValueError:
-            return text(f"Error: host_ip '{host_ip}' is not a valid IP address.")
+            return text(
+                f"Error: host_ip '{host_ip}' is not a valid IP address.",
+                is_error=True,
+            )
     if "deterministic" in sections and not host_ip:
         return text(
-            "Error: the deterministic section lists every host, so it needs host_ip."
+            "Error: the deterministic section lists every host, so it needs host_ip.",
+            is_error=True,
         )
     try:
         max_rows = int(arguments.get("max_rows", 50))
     except (TypeError, ValueError):
-        return text("Error: max_rows must be an integer.")
+        return text("Error: max_rows must be an integer.", is_error=True)
 
     options = {
         "sections": sections,
@@ -2453,11 +2533,11 @@ async def handle_get_cgnat_status(
             _collect_cgnat_status, router_name, timeout, options
         )
     except ValueError as ve:
-        return text(f"Error: {ve}")
+        return text(f"Error: {ve}", is_error=True)
     except ConnectError as ce:
-        return text(f"Connection error to {router_name}: {ce}")
+        return text(f"Connection error to {router_name}: {ce}", is_error=True)
     except Exception as e:
-        return text(f"An error occurred: {e}")
+        return text(f"An error occurred: {e}", is_error=True)
 
     status = {
         "router_name": router_name,
@@ -2535,9 +2615,15 @@ def create_mcp_server() -> Server:
             )
 
             content_blocks = await handler(arguments, context=context)
-            return content_blocks
+            return types.CallToolResult(
+                content=list(content_blocks),
+                isError=getattr(content_blocks, "is_error", False),
+            )
 
-        return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Unknown tool: {name}")],
+            isError=True,
+        )
 
     @app.list_resources()
     async def list_resources() -> list[types.Resource]:
