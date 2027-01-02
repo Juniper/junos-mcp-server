@@ -23,6 +23,17 @@ def get_device(name: str) -> dict:
     return deepcopy(_DEVICES[name])
 
 
+def failure_text(call, *args, **kwargs) -> str:
+    """Return the text of the ToolError that the call must raise."""
+    from jmcp import ToolError
+
+    try:
+        call(*args, **kwargs)
+    except ToolError as e:
+        return str(e)
+    raise AssertionError("the call was expected to fail")
+
+
 # Set-format (`| display inheritance | display set`) configuration fixtures
 # for the candidate blocklist check, which reads the committed and candidate
 # databases from the device after a load.

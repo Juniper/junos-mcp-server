@@ -1,9 +1,8 @@
 import tempfile
 import unittest
-import mcp.types as types
 from pathlib import Path
 
-from jmcp import check_command_blocklist, check_config_blocklist, _is_error_content
+from jmcp import check_command_blocklist, check_config_blocklist
 
 
 class BlocklistGuardrailsTests(unittest.TestCase):
@@ -186,26 +185,6 @@ class CommandBlocklistGuardrailsTests(unittest.TestCase):
 
             self.assertTrue(blocked)
             self.assertIn("not found", message)
-
-
-class ToolErrorClassificationTests(unittest.TestCase):
-    def test_blocked_message_is_error(self):
-        blocks = [
-            types.TextContent(
-                type="text",
-                text="Blocked configuration rejected: line 'x' matches blocked pattern 'y'",
-            )
-        ]
-        self.assertTrue(_is_error_content(blocks))
-
-    def test_blocked_command_message_is_error(self):
-        blocks = [
-            types.TextContent(
-                type="text",
-                text="Blocked command rejected: command 'request system reboot now' matches blocked pattern 'request system reboot'",
-            )
-        ]
-        self.assertTrue(_is_error_content(blocks))
 
 
 if __name__ == "__main__":

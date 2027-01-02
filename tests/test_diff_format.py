@@ -18,7 +18,11 @@ from tests.test_commit_confirmed import (
     _load_args,
     _make_context,
 )
-from tests.test_device_data import COMMITTED_SET_CONFIG, mock_candidate_config
+from tests.test_device_data import (
+    COMMITTED_SET_CONFIG,
+    failure_text,
+    mock_candidate_config,
+)
 
 XML_DIFF = """
 <configuration>
@@ -150,7 +154,7 @@ class DiffFormatTests(_DeviceTestCase):
         )
         # Would replace the blocklist message if it were read first.
         self.device.rpc.get_configuration.side_effect = RuntimeError("rpc failed")
-        text = self._run(diff_format="xml")
+        text = failure_text(self._run, diff_format="xml")
         self.assertIn("resulting candidate change", text)
         self.assertIn("Nothing was committed", text)
         self.assertNotIn("could not read the XML diff", text)
@@ -167,9 +171,8 @@ class DiffFormatTests(_DeviceTestCase):
 
     def test_device_without_an_xml_diff_commits_nothing(self):
         self.device.rpc.get_configuration.return_value = etree.XML(TEXT_REPLY.strip())
-        result = self._call(diff_format="xml")
-        self.assertIn("could not read the XML diff", result[0].text)
-        self.assertTrue(jmcp._is_error_content(result))
+        text = failure_text(self._call, diff_format="xml")
+        self.assertIn("could not read the XML diff", text)
         self.cu.commit_check.assert_not_called()
         self.cu.commit.assert_not_called()
         self.cu.rollback.assert_called_once()
@@ -177,15 +180,14 @@ class DiffFormatTests(_DeviceTestCase):
 
     def test_rpc_error_on_the_xml_diff_commits_nothing(self):
         self.device.rpc.get_configuration.side_effect = RuntimeError("rpc failed")
-        text = self._run(diff_format="xml")
+        text = failure_text(self._run, diff_format="xml")
         self.assertIn("could not read the XML diff (rpc failed)", text)
         self.cu.commit.assert_not_called()
         self.cu.rollback.assert_called_once()
 
     def test_invalid_diff_format_never_touches_device(self):
-        result = self._call(diff_format="set")
-        self.assertIn("diff_format must be one of text, xml", result[0].text)
-        self.assertTrue(jmcp._is_error_content(result))
+        text = failure_text(self._call, diff_format="set")
+        self.assertIn("diff_format must be one of text, xml", text)
         self.mock_config_cls.assert_not_called()
 
     def test_schema_declares_diff_format(self):

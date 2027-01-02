@@ -12,7 +12,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import jmcp
-from tests.test_device_data import get_device
+from tests.test_device_data import failure_text, get_device
 
 
 def load_devices(devices_file: str) -> bool:
@@ -65,11 +65,10 @@ class JunosPfeHelperTests(unittest.TestCase):
         mock_device_class.side_effect = jmcp.ConnectError(mock_dev)
         devices = {"router1": get_device("router1")}
         jmcp.devices = devices
-        result = jmcp._run_junos_pfe_command(
-            "router1", "fpc0", "show version", timeout=10
+        text = failure_text(
+            jmcp._run_junos_pfe_command, "router1", "fpc0", "show version", timeout=10
         )
-        self.assertIsInstance(result, str)
-        self.assertIn("Connection error", result)
+        self.assertIn("Connection error", text)
 
     @patch("jmcp.Device")
     def test_run_junos_pfe_command_value_error(self, mock_device_class):
@@ -78,11 +77,14 @@ class JunosPfeHelperTests(unittest.TestCase):
         ):
             devices = {"router1": get_device("router1")}
             jmcp.devices = devices
-            result = jmcp._run_junos_pfe_command(
-                "router1", "fpc0", "show version", timeout=10
+            text = failure_text(
+                jmcp._run_junos_pfe_command,
+                "router1",
+                "fpc0",
+                "show version",
+                timeout=10,
             )
-            self.assertIsInstance(result, str)
-            self.assertIn("Error:", result)
+            self.assertIn("Error:", text)
 
     @patch("jmcp.Device")
     def test_run_junos_pfe_command_generic_exception(self, mock_device_class):
@@ -93,11 +95,10 @@ class JunosPfeHelperTests(unittest.TestCase):
         mock_device_class.return_value = mock_device
         devices = {"router1": get_device("router1")}
         jmcp.devices = devices
-        result = jmcp._run_junos_pfe_command(
-            "router1", "fpc0", "show version", timeout=10
+        text = failure_text(
+            jmcp._run_junos_pfe_command, "router1", "fpc0", "show version", timeout=10
         )
-        self.assertIsInstance(result, str)
-        self.assertIn("An error occurred", result)
+        self.assertIn("An error occurred", text)
 
 
 if __name__ == "__main__":

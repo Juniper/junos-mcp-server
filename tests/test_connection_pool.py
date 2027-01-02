@@ -19,7 +19,7 @@ if str(ROOT_DIR) not in sys.path:
 
 import jmcp
 from jnpr.junos.exception import RpcTimeoutError, UnlockError
-from tests.test_device_data import get_device
+from tests.test_device_data import failure_text, get_device
 
 
 class ConnectionPoolLifecycleTests(unittest.TestCase):
@@ -195,7 +195,8 @@ class LoadCommitLockLeakTests(unittest.TestCase):
         ctx.warning = AsyncMock()
         ctx.error = AsyncMock()
 
-        result = asyncio.run(
+        text = failure_text(
+            asyncio.run,
             jmcp.handle_load_and_commit_config(
                 {
                     "router_name": "router1",
@@ -203,10 +204,10 @@ class LoadCommitLockLeakTests(unittest.TestCase):
                     "config_format": "set",
                 },
                 ctx,
-            )
+            ),
         )
 
-        self.assertIn("Failed to load/commit configuration", result[0].text)
+        self.assertIn("Failed to load/commit configuration", text)
         # Cleanup dropped the transport...
         mock_device.close.assert_called()
         # ...and the pool actually evicts it: the next borrow builds a fresh

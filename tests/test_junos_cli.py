@@ -84,7 +84,7 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
         return (await self.call(request)).root
 
     async def test_default_text_preserves_command_and_timeout(self):
-        self.device.cli.return_value = "Junos: 25.4\n"
+        self.device.rpc.cli.return_value = "Junos: 25.4\n"
         result = await self.call_tool(
             "execute_junos_command",
             router_name="router1",
@@ -93,8 +93,8 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.content[0].text, "Junos: 25.4\n")
         self.get_connection.assert_called_once_with("router1", 42)
-        self.device.cli.assert_called_once_with(
-            "show version | match Junos", format="text", warning=False
+        self.device.rpc.cli.assert_called_once_with(
+            command="show version | match Junos", format="text"
         )
 
     async def test_xml_and_json_single_router(self):
@@ -108,7 +108,7 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
             ("json", {"system-information": [{"host-name": [{"data": "router1"}]}]}),
         ):
             with self.subTest(format=output_format):
-                self.device.cli.return_value = response
+                self.device.rpc.cli.return_value = response
                 result = await self.call_tool(
                     "execute_junos_command",
                     router_name="router1",
@@ -121,8 +121,8 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(root.findtext("host-name"), "router1")
                 else:
                     self.assertEqual(json.loads(result.content[0].text), response)
-                self.device.cli.assert_called_with(
-                    "show system information", format=output_format, warning=False
+                self.device.rpc.cli.assert_called_with(
+                    command="show system information", format=output_format
                 )
 
     async def test_real_pyez_cli_xml_and_json(self):
@@ -167,7 +167,7 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
             b"<rpc-reply><system-information>first</system-information>"
             b"<system-information>second</system-information></rpc-reply>"
         )
-        self.device.cli.return_value = reply[0]
+        self.device.rpc.cli.return_value = reply[0]
         result = await self.call_tool(
             "execute_junos_command",
             router_name="router1",
@@ -189,8 +189,8 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
             ("json", {"host-name": "router1"}),
         ):
             with self.subTest(format=output_format):
-                self.device.cli.reset_mock()
-                self.device.cli.return_value = response
+                self.device.rpc.cli.reset_mock()
+                self.device.rpc.cli.return_value = response
                 arguments = {
                     "router_names": ["router1", "router2"],
                     "command": "show system information",
@@ -215,11 +215,9 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(json.loads(item["output"]), response)
                     else:
                         self.assertEqual(item["output"], response)
-                self.assertEqual(self.device.cli.call_count, 2)
-                self.device.cli.assert_called_with(
-                    "show system information",
-                    format=output_format or "text",
-                    warning=False,
+                self.assertEqual(self.device.rpc.cli.call_count, 2)
+                self.device.rpc.cli.assert_called_with(
+                    command="show system information", format=output_format or "text"
                 )
 
     async def test_guardrails_and_invalid_format_prevent_execution(self):
@@ -255,13 +253,11 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(tool=tool, arguments=arguments):
                 result = await self.call_tool(tool, **arguments)
-                self.assertTrue(
-                    result.isError or "Blocked command" in result.content[0].text
-                )
+                self.assertTrue(result.isError)
         self.get_connection.assert_not_called()
 
     async def test_unexpected_structured_response_reports_failure(self):
-        self.device.cli.return_value = "unstructured output"
+        self.device.rpc.cli.return_value = "unstructured output"
         for output_format in ("xml", "json"):
             with self.subTest(format=output_format):
                 single = await self.call_tool(
@@ -278,6 +274,7 @@ class JunosCommandFormatTests(unittest.IsolatedAsyncioTestCase):
                     command="show version",
                     format=output_format,
                 )
+                self.assertTrue(batch.isError)
                 payload = json.loads(batch.content[0].text)
                 self.assertEqual(payload["results"][0]["status"], "failed")
                 self.assertIn(

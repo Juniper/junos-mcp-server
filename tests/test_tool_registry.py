@@ -69,6 +69,7 @@ class ToolRegistryTests(unittest.IsolatedAsyncioTestCase):
             params=types.CallToolRequestParams(name="add_device", arguments={}),
         )
         result = await handler(request)
+        self.assertTrue(result.root.isError)
         content = result.root.content
         self.assertEqual(len(content), 1)
         self.assertIn("Unknown tool: add_device", content[0].text)
